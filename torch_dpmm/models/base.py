@@ -18,7 +18,7 @@ class DPMMFunction(Function):
         data_contribution = emission_distr_class.expected_data_loglikelihood(data, emission_var_eta)
 
         log_unnorm_r = pi_contribution.unsqueeze(0) + data_contribution
-        log_r, _ = log_normalise(log_unnorm_r)
+        log_r, log_Z = log_normalise(log_unnorm_r)
         r = th.exp(log_r)
 
         # compute the elbo
@@ -32,11 +32,11 @@ class DPMMFunction(Function):
         ctx.emission_distr_class = emission_distr_class
         ctx.prior_eta = prior_eta
 
-        return r, elbo / th.numel(data)
+        return r, -elbo / th.numel(data), log_Z
 
     @staticmethod
     @once_differentiable
-    def backward(ctx, pi_grad, elbo_grad):
+    def backward(ctx, pi_grad, elbo_grad, log_Z_grad):
         emission_distr_class = ctx.emission_distr_class
         prior_eta = ctx.prior_eta
         r, data, *var_eta = ctx.saved_tensors
@@ -74,43 +74,59 @@ class DPMM(nn.Module):
         # store the prior nat params of the mixture weights and create the variational parameters
         mix_weights_prior_theta = CategoricalSBP.validate_common_params(K, D, [1, alphaDP])
         self.mix_weights_var_eta = []
-        self.mix_weights_prior_eta = []
         for i, p in enumerate(CategoricalSBP.common_to_natural(mix_weights_prior_theta)):
             b_name = f'mix_prior_eta_{i}'
             p_name = f'mix_var_eta_{i}'
-            self.register_buffer(b_name, p)
+            self.register_buffer(b_name, p.contiguous())
             self.register_parameter(p_name, nn.Parameter(th.empty_like(p)))
-            self.mix_weights_prior_eta.append(self.get_buffer(b_name))
             self.mix_weights_var_eta.append(self.get_parameter(p_name))
 
         emission_prior_theta = emission_distr_class.validate_common_params(K, D, emission_prior_theta)
         self.emission_var_eta = []
-        self.emission_prior_eta = []
         for i, p in enumerate(emission_distr_class.common_to_natural(emission_prior_theta)):
             b_name = f'emission_prior_eta_{i}'
             p_name = f'emission_var_eta_{i}'
-            self.register_buffer(b_name, p)
+            self.register_buffer(b_name, p.contiguous())
             self.register_parameter(p_name, nn.Parameter(th.empty_like(p)))
-            self.emission_prior_eta.append(self.get_buffer(b_name))
             self.emission_var_eta.append(self.get_parameter(p_name))
+            
+    @property
+    def mix_weights_prior_eta(self):
+        return [self.get_buffer(f'mix_prior_eta_{i}') for i in range(len(self.mix_weights_var_eta))]
 
-        self.init_var_params()
+    @property
+    def emission_prior_eta(self):
+        return [self.get_buffer(f'emission_prior_eta_{i}') for i in range(len(self.emission_var_eta))]
 
     def forward(self, x):
         return DPMMFunction.apply(x, self.emission_distr_class,
                                   self.mix_weights_prior_eta + self.emission_prior_eta,  # concatenate the eta lists
                                   *(self.mix_weights_var_eta + self.emission_var_eta))  # concatenate the eta lists
 
-    def init_var_params(self, x=None, mask=None):
+    def init_var_params(self, x=None, mask=None, mix_init_theta=None, emission_init_theta=None):
         if mask is None:
             mask = th.ones(self.K, dtype=th.bool, device=self.mix_weights_var_eta[0].device)
 
-        for p in self.mix_weights_var_eta:
-            p.data[mask] = 1
+        K = th.sum(mask)
+        mix_init_eta = None
+        if mix_init_theta is not None:
+            mix_init_theta = CategoricalSBP.validate_common_params(K, self.D, mix_init_theta)
+            mix_init_eta = CategoricalSBP.common_to_natural(mix_init_theta)
 
-        init_v = self._get_init_vals_emission_var_eta(x, mask)
+        for i, p in enumerate(self.mix_weights_var_eta):
+            if mix_init_eta is not None:
+                p.data[mask] = mix_init_eta[i]
+            else:
+                p.data[mask] = 1
+
+        if emission_init_theta is not None:
+            emission_init_theta = self.emission_distr_class.validate_common_params(K, self.D, emission_init_theta)
+            emission_init_eta = self.emission_distr_class.common_to_natural(emission_init_theta)
+        else:
+            emission_init_eta = self._get_init_vals_emission_var_eta(x, mask)
+
         for i, p in enumerate(self.emission_var_eta):
-            p.data[mask] = init_v[i]
+            p.data[mask] = emission_init_eta[i]
 
     def _get_init_vals_emission_var_eta(self, x, mask):
         raise NotImplementedError('This should be implmented in the sublcasses!')
@@ -133,11 +149,4 @@ class DPMM(nn.Module):
         expected_emission_params = [v.detach() for v in self.emission_distr_class.expected_params(self.emission_var_eta)]
 
         return r, expected_emission_params
-
-    @th.no_grad()
-    def get_expected_log_likelihood(self, x):
-        log_r = CategoricalSBP.expected_log_params(self.mix_weights_var_eta)[0]
-        exp_data_loglike = self.emission_distr_class.expected_data_loglikelihood(x, self.emission_var_eta)
-        _, logZ = log_normalise(exp_data_loglike+log_r)
-        return logZ
 
