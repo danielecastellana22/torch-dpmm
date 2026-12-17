@@ -1,6 +1,8 @@
+import numpy as np
 import torch as th
 from abc import ABC
 from .base import ExponentialFamilyDistribution
+from torch_dpmm.utils.constraints import AnyValue, Positive, PositiveDefinite, GreaterThan
 from torch_dpmm.utils.constants import *
 from torch_dpmm.utils.mat_utils import *
 from torch_dpmm.utils.misc import *
@@ -76,16 +78,26 @@ class BaseNIW(ExponentialFamilyDistribution, ABC):
 
     @classmethod
     def _h_x(cls, x: list[th.Tensor]) -> th.Tensor:
-        cls._inner_h_x(*x)
+        return cls._inner_h_x(*x)
 
     @classmethod
     def _inner_h_x(cls, mu, Sigma):
         D = mu.shape[-1]
-        return th.pow(cls._mat_ops_class.det(Sigma), -0.5 * (D + 2)) * th.pow(PI, -0.5 * D)
+        return th.pow(cls._mat_ops_class.det(Sigma), -0.5 * (D + 2)) * (2 * PI) ** (-0.5 * D)
 
     @classmethod
     def _A_eta(cls, eta: list[th.Tensor]) -> th.Tensor:
         return cls._inner_A_eta(*cls.natural_to_common(eta))
+
+    @classmethod
+    def _log_gamma_nu(cls, nu, D):
+        # the nu-dependent part of A(eta) for an inverse Wishart over D x D matrices: log of the multivariate gamma
+        return th.special.multigammaln(0.5 * nu, D)
+
+    @classmethod
+    def _digamma_nu(cls, nu, D):
+        # its derivative w.r.t. nu / 2, which enters E[log det Sigma]
+        return multidigamma(0.5 * nu, D)
 
     @classmethod
     def _inner_A_eta(cls, mu0, lam, Phi, nu):
@@ -93,7 +105,7 @@ class BaseNIW(ExponentialFamilyDistribution, ABC):
         res = -0.5 * D * th.log(lam)
         res += -0.5 * nu * cls._mat_ops_class.log_det(Phi)
         res += 0.5 * D * nu * LOG_2
-        res += th.special.multigammaln(0.5 * nu, D)
+        res += cls._log_gamma_nu(nu, D)
         return res
 
     @classmethod
@@ -131,13 +143,13 @@ class BaseNIW(ExponentialFamilyDistribution, ABC):
             inv = cls._mat_ops_class.inv_M(Phi)
             return -0.5 * nu.view(nu.shape + (1,) * (inv.ndim - nu.ndim)) * inv
         elif idx == 3:
-            return -0.5 * cls._mat_ops_class.log_det(Phi) + 0.5 * D * LOG_2 + 0.5 * multidigamma(0.5 * nu, D)
+            return -0.5 * cls._mat_ops_class.log_det(Phi) + 0.5 * D * LOG_2 + 0.5 * cls._digamma_nu(nu, D)
         else:
             inv = cls._mat_ops_class.inv_M(Phi)
             return [nu.unsqueeze(-1) * cls._mat_ops_class.inv_M_v(Phi, mu0),
                     -0.5 * D / lam - 0.5 * nu * cls._mat_ops_class.trace_M(cls._mat_ops_class.inv_M_v_vT(Phi, mu0)),
                     -0.5 * nu.view(nu.shape + (1,) * (inv.ndim - nu.ndim)) * inv,
-                    -0.5 * cls._mat_ops_class.log_det(Phi) + 0.5 * D * LOG_2 + 0.5 * multidigamma(0.5 * nu, D)]
+                    -0.5 * cls._mat_ops_class.log_det(Phi) + 0.5 * D * LOG_2 + 0.5 * cls._digamma_nu(nu, D)]
 
     @classmethod
     def natural_to_common(cls, eta: list[th.Tensor]) -> list[th.Tensor]:
@@ -185,13 +197,24 @@ class FullNIW(BaseNIW):
             'GreaterThan(D+1)' requires the parameter to be strictly greater than D+1.
     """
     _mat_ops_class = FullMatOps
-    _theta_shape_list = ['[K, D]', '[K]', '[K, D, D]', '[K]']
-    _theta_constraints_list = ['AnyValue()', 'Positive()', 'PositiveDefinite()', 'GreaterThan(D+1)']
+    _theta_shape_list = [lambda K, D: [K, D],
+                         lambda K, D: [K],
+                         lambda K, D: [K, D, D],
+                         lambda K, D: [K]]
+    _theta_constraints_list = [lambda K, D: AnyValue(),
+                               lambda K, D: Positive(),
+                               lambda K, D: PositiveDefinite(),
+                               lambda K, D: GreaterThan(D+1)]
 
 
 class DiagonalNIW(BaseNIW):
     """
     Represents a Diagonal Normal-Inverse-Wishart (NIW) distribution.
+
+    Each dimension d has its own variance with an independent Normal-Inverse-Gamma prior:
+    s_d ~ IG(nu / 2, Phi_d / 2) and mu_d | s_d ~ N(mu0_d, s_d / lambda). The statistics and the updates are those of
+    the NIW restricted to diagonal matrices; the nu-part of the log-partition is D * lgamma(nu / 2) instead of the
+    multivariate gamma of the D x D inverse Wishart.
 
     This class is a specific implementation of the Normal-Inverse-Wishart
     distribution where the covariance matrices are assumed to be diagonal. It
@@ -210,74 +233,74 @@ class DiagonalNIW(BaseNIW):
             values for each parameter to ensure mathematical correctness.
     """
     _mat_ops_class = DiagonalMatOps
-    _theta_shape_list = ['[K, D]', '[K]', '[K, D]', '[K]']
-    _theta_constraints_list = ['AnyValue()', 'Positive()', 'Positive()', 'GreaterThan(D+1)']
+    _theta_shape_list = [lambda K, D: [K, D],
+                         lambda K, D: [K],
+                         lambda K, D: [K, D],
+                         lambda K, D: [K]]
+    # independent inverse gammas: E[s_d] = Phi_d / (nu - 2) is finite for nu > 2
+    _theta_constraints_list = [lambda K, D: AnyValue(),
+                               lambda K, D: Positive(),
+                               lambda K, D: Positive(),
+                               lambda K, D: GreaterThan(2)]
+
+    @classmethod
+    def _inner_h_x(cls, mu, Sigma):
+        # base measure of one Normal-Inverse-Gamma per dimension: prod_d s_d^{-3/2} (2 pi)^{-1/2}
+        D = mu.shape[-1]
+        return th.pow(cls._mat_ops_class.det(Sigma), -1.5) * (2 * PI) ** (-0.5 * D)
+
+    @classmethod
+    def _log_gamma_nu(cls, nu, D):
+        # D independent inverse gammas with shape nu / 2
+        return D * th.lgamma(0.5 * nu)
+
+    @classmethod
+    def _digamma_nu(cls, nu, D):
+        return D * th.digamma(0.5 * nu)
 
 
 class SingleNIW(DiagonalNIW):
+    r"""
+    Normal-Inverse-Gamma prior over an isotropic Gaussian N(mu, s I), written in per-dimension units:
+    common params [mu0, lam, p, nu] correspond to
+
+     .. :math:
+        s \sim IG(D \nu / 2, D p / 2), \qquad \mu | s \sim N(\mu_0, s / \lambda I)
+
+    (i.e. phi = D p and nu' = D nu in the standard parametrisation, where nu' counts one per observed dimension).
+    The statistics and the updates are those of a diagonal NIW with equal entries; only the nu-dependent part of
+    the log-partition A(eta) (hence E[T_3] = E[-0.5 D log s] and the KL) and E[s] are specific to the scalar s.
     """
-    Represents a Single Normal-Inverse-Wishart (NIW) distribution as a special case
-    of a Diagonal Normal-Inverse-Wishart (DiagonalNIW).
-
-    This class is specifically designed for handling NIW distributions with a
-    single component. It extends the general DiagonalNIW and overrides some of
-    its key methods to adapt functionality for the single-component case. It is
-    useful in probabilistic modeling and Bayesian statistical applications that
-    involve Normal-Inverse-Wishart priors. The class provides capabilities for
-    conversions between natural and common parameters, computation of expected
-    values, and transformation of data.
-
-    Methods
-    -------
-    _h_x(cls, x: list[th.Tensor]) -> th.Tensor
-        Computes a transformation on the provided data tensors specific
-        to the SingleNIW model.
-
-    _A_eta(cls, eta: list[th.Tensor]) -> th.Tensor
-        Calculates a value associated with the natural parameters of
-        the SingleNIW model.
-
-    _T_x(cls, x: list[th.Tensor], idx=None) -> list[th.Tensor] | th.Tensor
-        Computes sufficient statistics for the given data under the
-        SingleNIW setting.
-
-    expected_T_x(cls, eta: list[th.Tensor], idx=None) -> list[th.Tensor] | th.Tensor
-        Computes the expected sufficient statistics for the given natural
-        parameters under the SingleNIW model.
-
-    natural_to_common(cls, eta: list[th.Tensor]) -> list[th.Tensor]
-        Converts natural parameters into common parameters for the SingleNIW model.
-
-    common_to_natural(cls, theta: list[th.Tensor]) -> list[th.Tensor]
-        Converts common parameters into natural parameters for the SingleNIW model.
-
-    Raises
-    ------
-    This class does not describe raised errors in the documentation. Refer to the
-    individual methods for potential exceptions.
-
-    Attributes
-    ----------
-    The attributes and constraints for this class are inherited and pre-defined.
-    Special attribute types such as `_theta_shape_list` and `_theta_constraints_list`
-    are excluded from the documentation as they are internal.
-    """
-    _theta_shape_list = ['[K, D]', '[K]', '[K]', '[K]']
-    _theta_constraints_list = ['AnyValue()', 'Positive()', 'Positive()', 'GreaterThan(D+1)']
+    _theta_shape_list = [lambda K, D: [K, D],
+                         lambda K, D: [K],
+                         lambda K, D: [K],
+                         lambda K, D: [K]]
+    # E[s] = p / (nu - 2 / D) is finite for nu > 2 / D
+    _theta_constraints_list = [lambda K, D: AnyValue(),
+                               lambda K, D: Positive(),
+                               lambda K, D: Positive(),
+                               lambda K, D: GreaterThan(2 / D)]
 
     @classmethod
     def _h_x(cls, x: list[th.Tensor]) -> th.Tensor:
+        # base measure of the Normal-Inverse-Gamma over (mu, s): s^{-(D+2)/2} (2 pi)^{-D/2}
         mu, s = x[0], x[1]
         D = mu.shape[-1]
-        Sigma = s.view(-1, 1).expand(-1, D)
-        return cls._inner_h_x(mu, Sigma)
+        return th.pow(s, -0.5 * (D + 2)) * (2 * PI) ** (-0.5 * D)
 
     @classmethod
     def _A_eta(cls, eta: list[th.Tensor]) -> th.Tensor:
+        # log-partition of the Normal-Inverse-Gamma: with a = D nu / 2 and b = D p / 2,
+        # A = -D/2 log(lam) + lgamma(a) - a log(b) = -D/2 log(lam) - D nu / 2 log(p) + lgamma(a) - a log(D / 2)
         mu, lam, p, nu = cls.natural_to_common(eta)
         D = mu.shape[-1]
-        Phi = p.view(-1, 1).expand(-1, D)
-        return cls._inner_A_eta(mu, lam, Phi, nu)
+        a = 0.5 * D * nu
+        return -0.5 * D * th.log(lam) - a * th.log(p) + th.lgamma(a) - a * np.log(0.5 * D)
+
+    @classmethod
+    def _expected_minus_half_D_log_s(cls, p, nu, D):
+        # E[-0.5 D log s] = -0.5 D (log b - digamma(a)) with a = D nu / 2 and b = D p / 2
+        return -0.5 * D * (th.log(0.5 * D * p) - th.digamma(0.5 * D * nu))
 
     @classmethod
     def _T_x(cls, x: list[th.Tensor], idx=None) -> list[th.Tensor] | th.Tensor:
@@ -295,10 +318,13 @@ class SingleNIW(DiagonalNIW):
     def expected_T_x(cls, eta: list[th.Tensor], idx=None) -> list[th.Tensor] | th.Tensor:
         mu, lam, p, nu = cls.natural_to_common(eta)
         D = mu.shape[-1]
+        if idx == 3:
+            return cls._expected_minus_half_D_log_s(p, nu, D)
         Phi = p.view(-1, 1).expand(-1, D)
         ris = cls._inner_expected_T_x(mu, lam, Phi, nu, idx)
         if idx is None:
             ris[2] = ris[2].sum(-1)
+            ris[3] = cls._expected_minus_half_D_log_s(p, nu, D)
         elif idx == 2:
             ris = ris.sum(-1)
         return ris
@@ -371,13 +397,15 @@ class SphericalNormal(ExponentialFamilyDistribution):
     # natural params: eta_1, eta_2
 
     _theta_names = ['mu', 'lam']
-    _theta_shape_list = ['[K, D]', '[K]']
-    _theta_constraints_list = ['AnyValue()', 'Positive()']
+    _theta_shape_list = [lambda K, D: [K, D],
+                         lambda K, D: [K]]
+    _theta_constraints_list = [lambda K, D: AnyValue(),
+                               lambda K, D: Positive()]
 
     @classmethod
     def _h_x(cls, x: list[th.Tensor]) -> th.Tensor:
         D = x[0].shape[-1]
-        return th.pow(PI, -0.5 * D)
+        return th.tensor((2 * PI) ** (-0.5 * D))
 
     @classmethod
     def _A_eta(cls, eta: list[th.Tensor]) -> th.Tensor:
@@ -391,7 +419,7 @@ class SphericalNormal(ExponentialFamilyDistribution):
         if idx == 0:
             return x
         elif idx == 1:
-            return th.sum(x**2, -1)
+            return -0.5 * th.sum(x**2, -1)
         else:
             return [x, -0.5 * th.sum(x**2, -1)]
 

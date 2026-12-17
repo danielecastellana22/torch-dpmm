@@ -19,7 +19,12 @@ class CategoricalSBP(BayesianDistribution):
 
     @classmethod
     def expected_params(cls, eta: list[th.Tensor]) -> list[th.Tensor]:
-        return [th.exp(v) for v in cls.expected_log_params(eta)]
+        # the sticks v_k ~ Beta(u_k, v_k) are independent: E[pi_k] = E[v_k] prod_{j<k} E[1 - v_j]
+        # (not exp(E[log pi_k]), which is lower, most of all for small components)
+        u, v = cls.natural_to_common(eta)
+        log_E_v = th.log(u) - th.log(u + v)
+        log_E_one_minus_v = th.log(v) - th.log(u + v)
+        return [th.exp(log_E_v + th.cumsum(log_E_one_minus_v, dim=0) - log_E_one_minus_v)]
 
     @classmethod
     def expected_log_params(cls, eta) -> list[th.Tensor]:

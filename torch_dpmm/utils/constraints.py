@@ -77,7 +77,10 @@ class PositiveDefinite(BaseConstraint):
     of being positive definite.
     """
     def __call__(self, v):
-        return th.all(eigvalsh(v) > 0)
+        # eigvalsh reads only the lower triangle, so the symmetry is checked separately (up to float rounding)
+        scale = v.abs().amax(dim=(-2, -1), keepdim=True).clamp_min(1e-30)
+        is_symmetric = th.all((v - v.transpose(-2, -1)).abs() <= 1e-5 * scale)
+        return bool(is_symmetric) and bool(th.all(eigvalsh(v) > 0))
 
     def message(self, param_name, distr_name):
-        return f'Params {param_name} of {distr_name} must be positive definite.'
+        return f'Params {param_name} of {distr_name} must be symmetric positive definite.'

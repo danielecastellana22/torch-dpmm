@@ -460,7 +460,7 @@ class Mock_Gauss:
         return self.D / kappa + nu * np.inner(Q, Q)
 
     def _mahalDist_Post(self, X, k):
-        ''' Calc expected mahalonobis distance from comp k to each data atom
+        r''' Calc expected mahalonobis distance from comp k to each data atom
 
             Returns
             --------

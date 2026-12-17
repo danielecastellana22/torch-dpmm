@@ -38,4 +38,6 @@ def create_data_and_bnpy_model(is_diagonal):
         B_bnpy = B
 
     bnpy_hmodel = get_bnpy_impl(K, D, u, v, alphaDP, tau, c, n, B_bnpy, tau0, c0, n0, B0_bnpy)
-    return bnpy_hmodel, x, (u, v), (tau, c, B, n,), (alphaDP,), (tau0, c0, B0, n0)
+    # the full model needs the prior B0 as a D x D matrix (a vector would be broadcast along the rows)
+    B0_prior = B0 if is_diagonal else B0_bnpy
+    return bnpy_hmodel, x, (u, v), (tau, c, B, n,), (alphaDP,), (tau0, c0, B0_prior, n0)

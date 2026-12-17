@@ -2,6 +2,7 @@ import torch as th
 from .base import DPMM
 from torch_dpmm.bayesian_distributions import FullNormalINIW, DiagonalNormalNIW, SingleNormalNIW, UnitNormalSpherical
 from sklearn.cluster import kmeans_plusplus
+from torch_dpmm.utils.constants import DTYPE
 
 
 __all__ = ['FullGaussianDPMM', 'DiagonalGaussianDPMM', 'UnitGaussianDPMM', 'IsotropicGaussianDPMM']
@@ -51,41 +52,85 @@ def _get_gaussian_init_vals(x, D, mask, v_c=None, v_n=None):
 
     # compute initialisation for tau
     if x is None:
-        tau = th.zeros([K_to_init, D], device=mask.device)
+        tau = th.zeros([K_to_init, D], dtype=DTYPE, device=mask.device)
     else:
         x_np = x.detach().cpu().numpy()
+        # k-means++ draws its seed from torch's RNG, so th.manual_seed makes the initialisation reproducible
+        seed = int(th.randint(0, 2 ** 31 - 1, (1,)).item())
         # initialisation makes the difference: we should cover the input space
         if x_np.shape[0] >= K_to_init:
             # there are enough sample to init all K_to_init clusters
-            mean_np, _ = kmeans_plusplus(x_np, K_to_init)
-            tau = th.tensor(mean_np, device=mask.device)
+            mean_np, _ = kmeans_plusplus(x_np, K_to_init, random_state=seed)
+            tau = th.tensor(mean_np, dtype=DTYPE, device=mask.device)
         else:
             # there are few samples
             to_init = x_np.shape[0]
-            mean_np, _ = kmeans_plusplus(x_np, to_init)
-            tau = th.zeros([K_to_init, D], device=mask.device)
-            tau[:to_init] = th.tensor(mean_np, device=mask.device)
+            mean_np, _ = kmeans_plusplus(x_np, to_init, random_state=seed)
+            tau = th.zeros([K_to_init, D], dtype=DTYPE, device=mask.device)
+            tau[:to_init] = th.tensor(mean_np, dtype=DTYPE, device=mask.device)
 
-    # compute initialisation for B
-    B = th.tensor(1.0, device=mask.device)
-    if x is not None:
-        B = th.var(x) * B
+    # compute initialisation for B: the variance of x pooled over all its entries. Together with n = D + 2 it gives
+    # the expected precision (D + 2) / var(x): a wide start, so that the components compete and the extra ones are
+    # pruned (narrower, data-driven starts split the true clusters; see todo.md)
+    B = th.tensor(1.0, dtype=DTYPE, device=mask.device)
+    if x is not None and x.numel() > 1:
+        var_x = th.var(x.to(DTYPE))
+        if var_x > 0:  # constant data: keep 1
+            B = var_x.to(mask.device) * B
 
     # compute initialisation for c
-    c = v_c * th.ones([K_to_init], device=mask.device)
+    c = v_c * th.ones([K_to_init], dtype=DTYPE, device=mask.device)
 
     # compute initialisation for n
-    n = v_n * th.ones([K_to_init], device=mask.device)
+    n = v_n * th.ones([K_to_init], dtype=DTYPE, device=mask.device)
 
     return tau, c, B, n
 
 
-def _to_common_params(D, mu_prior, mu_prior_strength, var_prior, var_prior_strength):
-    mu0 = mu_prior
-    lam = mu_prior_strength
-    n = var_prior_strength + D + 1
-    Phi = var_prior * n
-    return mu0, lam, Phi, n
+def _check_strength(var_prior_strength):
+    if not th.all(th.as_tensor(var_prior_strength) > 0):
+        raise ValueError(f'var_prior_strength must be positive, got {var_prior_strength}.')
+
+
+def _as_tensor(var_prior):
+    # lists and arrays become tensors (a list times a number would repeat the list instead of scaling it)
+    return var_prior if isinstance(var_prior, th.Tensor) else th.as_tensor(var_prior, dtype=DTYPE)
+
+
+# From the interpretable prior to the common params of the NIW priors. For every model:
+#   mu0 = mu_prior, lambda = mu_prior_strength (mu | Sigma ~ N(mu0, Sigma / lambda)),
+#   E[Sigma] = var_prior and E[Sigma_dd]^2 / Var(Sigma_dd) = var_prior_strength (the relative precision kappa of
+#   the covariance around its mean: its standard deviation is var_prior / sqrt(kappa)).
+# Every kappa > 0 gives a valid prior with finite mean and variance.
+
+def _to_full_common_params(D, mu_prior, mu_prior_strength, var_prior, var_prior_strength):
+    # Sigma ~ IW(Phi, nu): E[Sigma] = Phi / (nu - D - 1), Var(Sigma_dd) = 2 E[Sigma_dd]^2 / (nu - D - 3)
+    _check_strength(var_prior_strength)
+    kappa = var_prior_strength
+    nu = 2 * kappa + D + 3
+    Phi = _as_tensor(var_prior) * (2 * kappa + 2)
+    return mu_prior, mu_prior_strength, Phi, nu
+
+
+def _to_diagonal_common_params(D, mu_prior, mu_prior_strength, var_prior, var_prior_strength):
+    # s_d ~ IG(nu / 2, Phi_d / 2), shape a = nu / 2: E[s_d] = Phi_d / (nu - 2), Var(s_d) = E[s_d]^2 / (a - 2)
+    _check_strength(var_prior_strength)
+    kappa = var_prior_strength
+    nu = 2 * kappa + 4
+    Phi = _as_tensor(var_prior) * (2 * kappa + 2)
+    return mu_prior, mu_prior_strength, Phi, nu
+
+
+def _to_isotropic_common_params(D, mu_prior, mu_prior_strength, var_prior, var_prior_strength):
+    # s ~ IG(D nu / 2, D p / 2) (per-dimension units, see SingleNIW), shape a = D nu / 2:
+    # E[s] = p / (nu - 2 / D), Var(s) = E[s]^2 / (a - 2)
+    _check_strength(var_prior_strength)
+    kappa = var_prior_strength
+    nu = (2 * kappa + 4) / D
+    p = _as_tensor(var_prior) * (2 * kappa + 2) / D
+    return mu_prior, mu_prior_strength, p, nu
+
+
 
 
 class FullGaussianDPMM(DPMM):
@@ -117,12 +162,14 @@ class FullGaussianDPMM(DPMM):
             K (int): Number of clusters to use (truncation level for DP).
             D (int): Dimensionality of the data.
             alphaDP (float): Concentration parameter for the Dirichlet Process.
-            mu_prior (Union[float, array-like]): Prior mean of the Gaussian distribution.
-            mu_prior_strength (float): Strength of the prior mean relative to the data.
-            var_prior (Union[float, array-like]): Prior variance (or covariance) for the Gaussian.
-            var_prior_strength (float): Strength of the prior variance relative to the data.
+            mu_prior (Union[float, array-like]): Prior mean of the cluster means (D).
+            mu_prior_strength (float): Precision of the cluster means around mu_prior, relative to their covariance:
+                mu | Sigma ~ N(mu_prior, Sigma / mu_prior_strength).
+            var_prior (Union[float, array-like]): Expected covariance matrix E[Sigma] (a scalar is var_prior * I).
+            var_prior_strength (float): Relative precision of Sigma around its mean, > 0:
+                E[Sigma_dd]^2 / Var(Sigma_dd). Its standard deviation is var_prior / sqrt(var_prior_strength).
         """
-        mu0, lam, Phi, nu = _to_common_params(D, mu_prior, mu_prior_strength, var_prior, var_prior_strength)
+        mu0, lam, Phi, nu = _to_full_common_params(D, mu_prior, mu_prior_strength, var_prior, var_prior_strength)
         super(FullGaussianDPMM, self).__init__(K, D, alphaDP, FullNormalINIW, [mu0, lam, Phi, nu])
         self.init_var_params()
 
@@ -159,12 +206,15 @@ class DiagonalGaussianDPMM(DPMM):
             K (int): Number of components for the initialization of the model.
             D (int): Dimensionality of the data.
             alphaDP (float): Concentration parameter for the Dirichlet Process.
-            mu_prior (float or array): Prior mean for the Gaussian distributions.
-            mu_prior_strength (float): Strength of the prior on the mean.
-            var_prior (float or array): Prior variance for the Gaussian distributions.
-            var_prior_strength (float): Strength of the prior on the variance.
+            mu_prior (float or array): Prior mean of the cluster means (D).
+            mu_prior_strength (float): Precision of the cluster means around mu_prior, relative to their variances:
+                mu_d | s_d ~ N(mu_prior_d, s_d / mu_prior_strength).
+            var_prior (float or array): Expected variance of each dimension E[s_d] (a scalar or D values).
+            var_prior_strength (float): Relative precision of each s_d around its mean, > 0: E[s_d]^2 / Var(s_d).
+                Its standard deviation is var_prior / sqrt(var_prior_strength).
         """
-        mu0, lam, Phi, nu = _to_common_params(D, mu_prior, mu_prior_strength, var_prior, var_prior_strength)
+        mu0, lam, Phi, nu = _to_diagonal_common_params(D, mu_prior, mu_prior_strength, var_prior,
+                                                       var_prior_strength)
         super(DiagonalGaussianDPMM, self).__init__(K, D, alphaDP, DiagonalNormalNIW, [mu0, lam, Phi, nu])
         self.init_var_params()
 
@@ -200,14 +250,16 @@ class IsotropicGaussianDPMM(DPMM):
             The dimensionality of the data.
         alphaDP : float
             The concentration parameter of the Dirichlet Process.
-        mu_prior : list[float]
-            Prior mean for the Gaussian components, given as a list matching the data dimensionality.
+        mu_prior : float or list[float]
+            Prior mean of the cluster means (D).
         mu_prior_strength : float
-            Strength of the prior on the mean.
-        var_prior : list[list[float]]
-            Prior covariance matrix for the Gaussian components, represented as a 2D list.
+            Precision of the cluster means around mu_prior, relative to their variance:
+            mu | s ~ N(mu_prior, s / mu_prior_strength I).
+        var_prior : float
+            Expected variance E[s] of the covariance s I.
         var_prior_strength : float
-            Strength of the prior on the covariance.
+            Relative precision of s around its mean, > 0: E[s]^2 / Var(s). Its standard deviation is
+            var_prior / sqrt(var_prior_strength).
 
         Raises:
         TypeError
@@ -217,8 +269,8 @@ class IsotropicGaussianDPMM(DPMM):
             for mu_prior or var_prior.
 
         """
-        mu0, lam, Phi, nu = _to_common_params(D, mu_prior, mu_prior_strength, var_prior, var_prior_strength)
-        super(IsotropicGaussianDPMM, self).__init__(K, D, alphaDP, SingleNormalNIW, [mu0, lam, Phi, nu])
+        mu0, lam, p, nu = _to_isotropic_common_params(D, mu_prior, mu_prior_strength, var_prior, var_prior_strength)
+        super(IsotropicGaussianDPMM, self).__init__(K, D, alphaDP, SingleNormalNIW, [mu0, lam, p, nu])
         self.init_var_params()
 
     def _get_init_vals_emission_var_eta(self, x: th.Tensor | None, mask):

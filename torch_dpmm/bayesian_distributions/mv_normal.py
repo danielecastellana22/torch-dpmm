@@ -47,17 +47,22 @@ class FullNormalINIW(BayesianDistribution):
     def expected_data_loglikelihood(cls, obs_data: th.Tensor, eta: list[th.Tensor]) -> th.Tensor:
         exp_distr_class = cls._exp_distr_class
         D = obs_data.shape[-1]
-        diff, c, B, n = _expand_and_compute_diff(obs_data, *exp_distr_class.natural_to_common(eta))
+        tau, c, B, n = exp_distr_class.natural_to_common(eta)
+        # (x-tau)^T B^-1 (x-tau) = |L^-1 (x-tau)|^2 with B = L L^T: one Cholesky per cluster and one triangular solve
+        # for all the samples (solving a D x D system for every (sample, cluster) pair is 6-190x slower)
+        L = th.linalg.cholesky(B)
+        diff = (obs_data.unsqueeze(0) - tau.unsqueeze(1)).transpose(1, 2)  # has shape K x D x BS
+        mahalanobis_dist = th.linalg.solve_triangular(L, diff, upper=False).pow(2).sum(1).T  # has shape BS x K
         # E_q [(x-mu)^T (cPrec)^-1 (x-mu)] = D/c + (x-mu)^T (nB^-1) (x-mu) = D/c + n (x-mu)^T (B^-1) (x-mu)
-        E_mahalanobis_dist = 0.5 * (D / c + n * FullMatOps.vT_inv_M_v(B, diff))
+        E_mahalanobis_dist = 0.5 * (D / c + n * mahalanobis_dist)
         return 0.5 * (- D * LOG_2PI) + exp_distr_class.expected_T_x(eta, 3) - E_mahalanobis_dist
 
 
 class DiagonalNormalNIW(BayesianDistribution):
     r"""
-    This class represent a diagonal multivariate normal with NormalInverseWishart distribution as a prior.
-    P(x | mu, diag(Sigma)) = N(mu, diag(Sigma))
-    Q(mu, diag(Sigma) | mu0, lam, nu, diag(Phi)) = NIW(mu0, lam, nu, diag(Phi))
+    This class represent a diagonal multivariate normal with an independent Normal-Inverse-Gamma prior per dimension.
+    P(x | mu, diag(s)) = N(mu, diag(s))
+    Q(mu, s | mu0, lam, Phi, nu) = prod_d N(mu_d | mu0_d, s_d / lam) IG(s_d | nu / 2, Phi_d / 2)
     """
 
     _exp_distr_class = DiagonalNIW
@@ -66,7 +71,8 @@ class DiagonalNormalNIW(BayesianDistribution):
     def expected_params(cls, eta: list[th.Tensor]) -> list[th.Tensor]:
         tau, c, B, n = cls.natural_to_common(eta)
         D = tau.shape[-1]
-        exp_Sigma = th.diag_embed(B) / (n - D - 1).view(-1, 1, 1)
+        # E[s_d] of IG(n / 2, B_d / 2) = B_d / (n - 2)
+        exp_Sigma = th.diag_embed(B) / (n - 2).view(-1, 1, 1)
 
         return [tau, exp_Sigma]
 
@@ -100,7 +106,8 @@ class SingleNormalNIW(BayesianDistribution):
     def expected_params(cls, eta: list[th.Tensor]) -> list[th.Tensor]:
         tau, c, s, n = cls.natural_to_common(eta)
         D = tau.shape[-1]
-        exp_Sigma = th.diag_embed(s.view(-1, 1).expand(-1, D) / (n - 2).view(-1, 1))
+        # E[s] of IG(D n / 2, D s / 2) = s / (n - 2 / D)
+        exp_Sigma = th.diag_embed(s.view(-1, 1).expand(-1, D) / (n - 2 / D).view(-1, 1))
 
         return [tau, exp_Sigma]
 
@@ -139,8 +146,8 @@ class UnitNormalSpherical(BayesianDistribution):
         BS, D = obs_data.shape
         # do the broadcast to consider BS dimension
         diff = obs_data.unsqueeze(1) - tau.unsqueeze(0)  # has shape BS x K x D
-        # E_q [(x-mu)^T (cPrec)^-1 (x-mu)] = D/c + (x-mu)^T (nB^-1) (x-mu) = D/c + n (x-mu)^T (B^-1) (x-mu)
-        E_mahalanobis_dist = 0.5 * (th.sum(diff**2, -1))
+        # E_q [(x-mu)^T (x-mu)] = D/lam + (x-tau)^T (x-tau): the D/lam term is the uncertainty on the mean
+        E_mahalanobis_dist = 0.5 * (D / lam + th.sum(diff**2, -1))
         return - 0.5 * (D * LOG_2PI) - E_mahalanobis_dist
 
     @classmethod

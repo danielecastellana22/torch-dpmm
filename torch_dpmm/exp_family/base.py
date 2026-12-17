@@ -1,6 +1,7 @@
 from typing import Any, Collection
 import torch as th
 from torch_dpmm.utils.constraints import *
+from torch_dpmm.utils.constants import DTYPE
 
 __all__ = ['ExponentialFamilyDistribution']
 
@@ -25,16 +26,17 @@ class ExponentialFamilyDistribution:
     # x: a sample of the distribution
 
     _theta_names = None
+    # one function (K, D) -> expected shape / constraint per common parameter
     _theta_shape_list = None
     _theta_constraints_list = None
 
     @staticmethod
     def __validate_params(name: str, value: Any,
-                          expected_shape: Collection[int], constraint: BaseConstraint):
+                          expected_shape: Collection[int], constraint: BaseConstraint, distr_name: str):
         expected_shape = tuple(expected_shape)
 
-        if not isinstance(value, th.Tensor):
-            value = th.tensor(value).float()
+        # parameters are always float32 (see DTYPE); tensors keep their device
+        value = th.as_tensor(value, dtype=DTYPE)
 
         if value.ndim == 0:
             if isinstance(constraint, PositiveDefinite):
@@ -58,7 +60,7 @@ class ExponentialFamilyDistribution:
 
         # check the constraint
         if not constraint(value):
-            raise ValueError(constraint.message(name, 'Gaussian-DPMM'))
+            raise ValueError(constraint.message(name, distr_name))
 
         return value
 
@@ -67,7 +69,8 @@ class ExponentialFamilyDistribution:
         out = []
         for i in range(len(theta)):
             out.append(cls.__validate_params(cls._theta_names[i], theta[i],
-                                             eval(cls._theta_shape_list[i]), eval(cls._theta_constraints_list[i])))
+                                             cls._theta_shape_list[i](K, D), cls._theta_constraints_list[i](K, D),
+                                             cls.__name__))
         return out
 
 

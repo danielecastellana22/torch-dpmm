@@ -132,7 +132,7 @@ def convertToN0(N):
 
 
 def c_Beta(eta1, eta0):
-    ''' Evaluate cumulant function of Beta distribution
+    r''' Evaluate cumulant function of Beta distribution
 
     Parameters
     -------
@@ -279,7 +279,7 @@ def calcSummaryStats(Data, LP,
                      mergePairSelection=None,
                      trackDocUsage=False,
                      **kwargs):
-    ''' Calculate sufficient statistics for global updates.
+    r''' Calculate sufficient statistics for global updates.
 
     Parameters
     -------
@@ -397,7 +397,7 @@ class Mock_DP:
 
     def get_global_suff_stats(self, Data, LP,
                               **kwargs):
-        ''' Calculate sufficient statistics for global updates.
+        r''' Calculate sufficient statistics for global updates.
 
         Parameters
         -------

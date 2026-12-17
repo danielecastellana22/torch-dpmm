@@ -14,10 +14,9 @@ def normalise(tab: th.Tensor):
 
 # we assume that we normalise over the last axis
 def log_normalise(log_tab):
-    log_max = th.max(log_tab, -1, keepdim=True).values
-    scaled_tab = log_tab-log_max
-    log_Z = th.log(th.sum(th.exp(scaled_tab), -1, keepdim=True)) + log_max
-    return (log_tab - log_Z), log_Z.squeeze(-1)
+    # normalise along the last dimension: returns log(tab / Z) and log(Z)
+    log_Z = th.logsumexp(log_tab, -1)
+    return log_tab - log_Z.unsqueeze(-1), log_Z
 
 
 def batched_trace_square_mat(mat, diag_coeff=None):

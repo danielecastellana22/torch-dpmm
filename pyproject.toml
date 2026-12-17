@@ -13,11 +13,25 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    'torch~=2.8.0',
-    'numpy~=2.3.3',
-    'scipy~=1.16.2',
-    'scikit-learn~=1.7.2'
+    'torch>=2.8.0',
+    'numpy>=2.3.3',
+    'scipy>=1.16.2',
+    'scikit-learn>=1.7.2'
 ]
 
 [project.urls]
 Homepage = "https://github.com/danielecastellana22/torch_dp"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["torch_dpmm"]
+
+[dependency-groups]
+dev = ["pytest"]
+examples = ["tqdm", "matplotlib", "jupyterlab"]
+
+[tool.uv]
+default-groups = ["dev", "examples"]

@@ -1,5 +1,6 @@
 import torch as th
 from .base import ExponentialFamilyDistribution
+from torch_dpmm.utils.constraints import Positive
 
 __all__ = ['Beta']
 
@@ -30,9 +31,9 @@ class Beta(ExponentialFamilyDistribution):
     # common params: [alpha, beta]
     # natural params: [eta_1, eta_2]
 
-    _theta_names = ['aplha', 'beta']
-    _theta_shape_list = ['[K]', '[K]']
-    _theta_constraints_list = ['Positive()', 'Positive()']
+    _theta_names = ['alpha', 'beta']
+    _theta_shape_list = [lambda K, D: [K], lambda K, D: [K]]
+    _theta_constraints_list = [lambda K, D: Positive(), lambda K, D: Positive()]
 
     @classmethod
     def _h_x(cls, x):

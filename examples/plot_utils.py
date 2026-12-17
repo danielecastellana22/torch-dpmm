@@ -23,7 +23,7 @@ def plot_Gauss2D_contour(
 
     mu = mu[:2]
     Sigma = Sigma[:2, :2]
-    D, V = np.linalg.eig(Sigma)
+    D, V = np.linalg.eigh(Sigma)  # Sigma is symmetric: real eigenvalues, orthonormal eigenvectors
     sqrtSigma = np.dot(V, np.sqrt(np.diag(D)))
 
     # Prep for plotting elliptical contours

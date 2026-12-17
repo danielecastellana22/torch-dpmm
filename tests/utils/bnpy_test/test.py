@@ -27,8 +27,9 @@ def get_bnpy_NIW_kl(hmodel):
 def get_bnpy_impl(K, D, u, v, alphaDP, tau, c, n, B_inv, tau0, c0, n0, B0_inv):
     post_params = ParamBag(K=K, D=D, m=tau.numpy().copy(), kappa=c.numpy().copy(),
                            nu=n.numpy().copy(), B=B_inv.numpy().copy())
-    prior_params = ParamBag(D=D, m=tau0.numpy().copy(), kappa=c0.numpy().copy(),
-                            nu=n0.numpy().copy(), B=B0_inv.numpy().copy())
+    # in bnpy the prior kappa and nu are scalars (NumPy 2 rejects 1-element arrays where a scalar is expected)
+    prior_params = ParamBag(D=D, m=tau0.numpy().copy(), kappa=c0.item(),
+                            nu=n0.item(), B=B0_inv.numpy().copy())
 
     obs = Mock_Gauss(K, D, post_params, prior_params)
     alloc = Mock_DP(K, u.numpy().copy(), v.numpy().copy(), 1, alphaDP.numpy().copy())
@@ -68,9 +69,12 @@ def get_bnpy_natural_to_common(hmodel):
             hmodel.obsModel.Post.B, hmodel.obsModel.Post.nu)
 
 
-def get_bnpy_train_it_results(hmodel, x, lr):
+def get_bnpy_train_it_results(hmodel, x, lr, resp=None):
+    # resp: optional responsibilities to use instead of bnpy's own ones (the update is then checked on its own)
     data = Mock_Data(x)
     LP = hmodel.calc_local_params(data)
+    if resp is not None:
+        LP['resp'] = resp
     pi = LP['resp'].copy()
     SS = hmodel.get_global_suff_stats(data, LP)
     elbo = hmodel.calc_evidence(data=data, LP=LP, SS=SS)

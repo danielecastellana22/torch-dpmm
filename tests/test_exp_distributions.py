@@ -2,7 +2,8 @@ import torch as th
 from torch.distributions import Beta as th_Beta, MultivariateNormal
 from torch.distributions import kl_divergence
 from torch_dpmm.exp_family import Beta, FullNIW, DiagonalNIW, SingleNIW, SphericalNormal
-from torch_dpmm.utils import  batched_trace_square_mat, multidigamma
+from torch_dpmm.utils.misc import batched_trace_square_mat, multidigamma
+from .utils.closed_form import nig_kl_div, diagonal_niw_kl_div
 
 
 B, K, D = 100, 20, 4
@@ -84,45 +85,63 @@ def test_NIW_full_kl():
 
 
 def test_NIW_diagonal_kl():
-    mu_0, lam_0, Phi_0_diag, nu_0 = (th.rand(K, D), th.rand(K), th.rand(K, D), D + th.randint(2, D, [K]))
-    mu_1, lam_1, Phi_1_diag, nu_1 = (th.rand(K, D), th.rand(K), th.rand(K, D), D + th.randint(2, D, [K]))
-    my_kl2 = mv_normal_wishart_kl_div(mu_0, lam_0, nu_0, 1. / Phi_0_diag, mu_1, lam_1, nu_1, 1. / Phi_1_diag,
-                                      is_V1_diagonal=True, is_V0_diagonal=True)
+    # one Normal-Inverse-Gamma per dimension
+    mu_0, lam_0, Phi_0_diag, nu_0 = (th.rand(K, D), th.rand(K) + .1, th.rand(K, D) + .1, D + th.randint(2, D, [K]))
+    mu_1, lam_1, Phi_1_diag, nu_1 = (th.rand(K, D), th.rand(K) + .1, th.rand(K, D) + .1, D + th.randint(2, D, [K]))
     my_kl = DiagonalNIW.kl_div(
         DiagonalNIW.common_to_natural([mu_0, lam_0, Phi_0_diag, nu_0]),
         DiagonalNIW.common_to_natural([mu_1, lam_1, Phi_1_diag, nu_1]))
+    my_kl2 = diagonal_niw_kl_div(mu_0, lam_0, Phi_0_diag, nu_0.float(), mu_1, lam_1, Phi_1_diag, nu_1.float())
 
-    assert th.isclose(my_kl.sum(), my_kl2.sum()), "mv_normal_inverse_wishart_kl with diagonal cov matrices"
+    assert th.allclose(my_kl, my_kl2, rtol=1e-4, atol=1e-4), "diagonal normal-inverse-gamma kl"
 
 
 def test_NIW_single_kl():
-    mu_0, lam_0, p_0, nu_0 = (th.rand(K, D), th.rand(K), th.rand(K), D + th.randint(2, D, [K]))
-    mu_1, lam_1, p_1, nu_1 = (th.rand(K, D), th.rand(K), th.rand(K), D + th.randint(2, D, [K]))
-
-    Phi_0_diag, Phi_1_diag = p_0.view(-1,1) * th.ones(K, D), p_1.view(-1,1) * th.ones(K, D)
-    my_kl2 = DiagonalNIW.kl_div(
-        DiagonalNIW.common_to_natural([mu_0, lam_0, Phi_0_diag, nu_0]),
-        DiagonalNIW.common_to_natural([mu_1, lam_1, Phi_1_diag, nu_1]))
+    # SingleNIW [mu0, lam, p, nu] is the NIG with a = D nu / 2, b = D p / 2
+    mu_0, lam_0, p_0, nu_0 = (th.rand(K, D), th.rand(K) + .1, th.rand(K) + .1, D + th.randint(2, D, [K]))
+    mu_1, lam_1, p_1, nu_1 = (th.rand(K, D), th.rand(K) + .1, th.rand(K) + .1, D + th.randint(2, D, [K]))
 
     my_kl = SingleNIW.kl_div(
         SingleNIW.common_to_natural([mu_0, lam_0, p_0, nu_0]),
         SingleNIW.common_to_natural([mu_1, lam_1, p_1, nu_1]))
+    my_kl2 = nig_kl_div(mu_0, lam_0, D * nu_0 / 2, D * p_0 / 2, mu_1, lam_1, D * nu_1 / 2, D * p_1 / 2)
 
-    assert th.isclose(my_kl.sum(), my_kl2.sum()), "mv_normal_inverse_wishart_kl with diagonal cov matrices"
+    assert th.allclose(my_kl, my_kl2, rtol=1e-4, atol=1e-4), "normal_inverse_gamma_kl"
 
 
-def test_o():
-    mu_0, lam_0, Phi_0_diag, nu_0 = (th.rand(K, D), th.rand(K), th.rand(K, D), D + th.randint(2, D, [K]))
-    mu_1, lam_1, Phi_1_diag, nu_1 = (th.rand(K, D), th.rand(K), th.rand(K, D), D + th.randint(2, D, [K]))
-    Phi_0, Phi_1 = th.diag_embed(Phi_0_diag), th.diag_embed(Phi_1_diag)
+def test_niw_densities_match_scipy():
+    # h(x) exp(eta . T(x) - A(eta)) must be the true density: checks h, T and A together
+    import math
+    import numpy as np
+    from scipy.stats import invwishart, multivariate_normal, invgamma
 
-    my_kl = DiagonalNIW.kl_div(
-        DiagonalNIW.common_to_natural([mu_0, lam_0, Phi_0_diag, nu_0]),
-        DiagonalNIW.common_to_natural([mu_1, lam_1, Phi_1_diag, nu_1]))
+    def code_log_pdf(cls, theta, x):
+        eta = cls.common_to_natural([t.double() for t in theta])
+        x = [v.double() for v in x]
+        out = th.log(cls._h_x(x)) - cls._A_eta(eta)
+        for e, t in zip(eta, cls._T_x(x)):
+            p = e * t
+            out = out + (p.reshape(p.shape[0], -1).sum(-1) if p.ndim > 1 else p)
+        return out.item()
 
-    my_kl2 = FullNIW.kl_div(
-        FullNIW.common_to_natural([mu_0, lam_0, Phi_0, nu_0]),
-        FullNIW.common_to_natural([mu_1, lam_1, Phi_1, nu_1]))
+    Dm, lam, nu = 3, 2.0, 7.0
+    mu0, mu = th.randn(1, Dm), th.randn(1, Dm)
+    a = th.randn(Dm, Dm)
+    Phi = a @ a.T + th.eye(Dm)
+    Sigma = th.tensor(invwishart.rvs(nu, Phi.numpy(), random_state=0), dtype=th.float32)
+    ref = (invwishart.logpdf(Sigma.numpy(), nu, Phi.numpy())
+           + multivariate_normal.logpdf(mu[0].numpy(), mu0[0].numpy(), Sigma.numpy() / lam))
+    my = code_log_pdf(FullNIW, [mu0, th.tensor([lam]), Phi[None], th.tensor([nu])], [mu, Sigma[None]])
+    assert math.isclose(my, ref, abs_tol=1e-4), 'full NIW density'
 
-    assert th.isclose(my_kl.sum(), my_kl2.sum()), "mv_normal_inverse_wishart_kl with diagonal cov matrices"
+    Phi_d, s_d = th.rand(1, Dm) + .5, th.rand(1, Dm) + .3
+    ref = sum(invgamma.logpdf(s_d[0, d].item(), nu / 2, scale=Phi_d[0, d].item() / 2)
+              + multivariate_normal.logpdf(mu[0, d].item(), mu0[0, d].item(), s_d[0, d].item() / lam) for d in range(Dm))
+    my = code_log_pdf(DiagonalNIW, [mu0, th.tensor([lam]), Phi_d, th.tensor([nu])], [mu, s_d])
+    assert math.isclose(my, ref, abs_tol=1e-4), 'diagonal NIW density'
 
+    p, s = 1.3, 0.8
+    ref = (invgamma.logpdf(s, Dm * nu / 2, scale=Dm * p / 2)
+           + multivariate_normal.logpdf(mu[0].numpy(), mu0[0].numpy(), s / lam * np.eye(Dm)))
+    my = code_log_pdf(SingleNIW, [mu0, th.tensor([lam]), th.tensor([p]), th.tensor([nu])], [mu, th.tensor([s])])
+    assert math.isclose(my, ref, abs_tol=1e-4), 'isotropic NIW density'
