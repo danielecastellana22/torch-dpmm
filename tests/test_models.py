@@ -285,15 +285,79 @@ def test_diagonal_expected_variance():
     assert th.allclose(exp_Sigma, th.diag_embed(Phi / (nu - 2).unsqueeze(-1)))
 
 
-def test_converting_the_dtype_gives_a_clear_error():
+def test_converting_the_dtype():
+    # model.double() and model.float() switch the dtype of the model; other dtypes give a clear error
     m = _make_model(UnitGaussianDPMM, {}, th.randn(50, D))
     m.double()
-    with pytest.raises(TypeError, match='float32'):
+    assert m.dtype == th.float64
+    assert m(th.randn(10, D))[1].dtype == th.float64
+    m.half()
+    with pytest.raises(TypeError, match='float64'):
         m(th.randn(10, D))
-    with pytest.raises(TypeError, match='float32'):
+    with pytest.raises(TypeError, match='float64'):
         m.init_var_params(th.randn(10, D))
-    m.to(th.float32)
+    m.float()
+    assert m.dtype == th.float32
     m(th.randn(10, D, dtype=th.float64))  # works again, and the data dtype does not matter
+
+
+def test_unsupported_dtype_argument():
+    with pytest.raises(TypeError, match='dtype'):
+        FullGaussianDPMM(K=K, D=D, alphaDP=1, mu_prior=0, mu_prior_strength=0.1, dtype=th.float16, **NIW_PRIOR)
+
+
+@pytest.mark.parametrize('model_class, kwargs', MODELS, ids=MODEL_IDS)
+def test_float64_model(model_class, kwargs):
+    # dtype=th.float64: parameters, buffers, gradients and outputs are float64, whatever the dtype of the data, and
+    # training gives the same results as in float32 when float32 is precise enough
+    th.manual_seed(0)
+    x = th.cat([th.randn(40, D) + 4 * th.randn(1, D) for _ in range(3)])
+    models = {}
+    for dtype in [th.float32, th.float64]:
+        th.manual_seed(1)
+        m = model_class(K=K, D=D, alphaDP=1, mu_prior=0, mu_prior_strength=0.1, dtype=dtype, **kwargs)
+        m.init_var_params(x)
+        for _ in range(5):
+            _one_step(m, x)
+        r, loss, log_Z = m(x)
+        loss.backward()
+        tensors = list(m.parameters()) + list(m.buffers()) + [p.grad for p in m.parameters()] + [r, loss, log_Z]
+        assert m.dtype == dtype and all(t.dtype == dtype for t in tensors)
+        models[dtype] = m
+    for p32, p64 in zip(models[th.float32].parameters(), models[th.float64].parameters()):
+        assert th.allclose(p32.double(), p64, rtol=1e-4, atol=1e-4)
+
+
+def test_float64_large_dataset():
+    # The natural parameters accumulate sum_i x_i x_i^T, and B = eta_3 - lam tau tau^T cancels: in float32 the error
+    # grows with N |mean|^2 and B is no longer positive definite (Cholesky error). float64 gives the exact posterior.
+    from torch_dpmm.bayesian_distributions import FullNormalINIW
+    th.manual_seed(0)
+    N, Dx = 100000, 2
+    x = th.randn(N, Dx, dtype=th.float64)
+    x[:, 0] = 300.  # a channel constant inside the cluster, away from 0
+    kw = dict(K=1, D=Dx, alphaDP=1, mu_prior=0, mu_prior_strength=0.01, var_prior=1, var_prior_strength=1)
+    # exact NIW posterior: B = Phi0 + S + lam0 N / (lam0 + N) (xbar - mu0)(xbar - mu0)^T, with Phi0 = 4 I
+    lam0, Phi0 = 0.01, 4 * th.eye(Dx, dtype=th.float64)
+    xbar = x.mean(0)
+    B = Phi0 + (x - xbar).T @ (x - xbar) + lam0 * N / (lam0 + N) * th.outer(xbar, xbar)
+
+    B_learnt = {}
+    for dtype in [th.float32, th.float64]:
+        m = FullGaussianDPMM(**kw, dtype=dtype)
+        m.init_var_params(x)
+        _one_step(m, x)  # K = 1: one step with lr = 1 gives the exact posterior
+        B_learnt[dtype] = FullNormalINIW.natural_to_common(m.emission_var_eta)[2][0].double()
+
+    # float32: B[0, 0] (about 900) is lost to rounding, B is not positive definite and the next forward fails
+    assert th.linalg.eigvalsh(B_learnt[th.float32]).min() < 0
+    with pytest.raises(th.linalg.LinAlgError):
+        m32 = FullGaussianDPMM(**kw)
+        m32.init_var_params(x)
+        _one_step(m32, x)
+        m32(x)
+    # float64: the exact posterior
+    assert th.allclose(B_learnt[th.float64], B, rtol=1e-6)
 
 
 def test_constraint_errors_name_the_distribution():

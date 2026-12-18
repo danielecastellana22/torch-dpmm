@@ -32,11 +32,11 @@ class ExponentialFamilyDistribution:
 
     @staticmethod
     def __validate_params(name: str, value: Any,
-                          expected_shape: Collection[int], constraint: BaseConstraint, distr_name: str):
+                          expected_shape: Collection[int], constraint: BaseConstraint, distr_name: str, dtype):
         expected_shape = tuple(expected_shape)
 
-        # parameters are always float32 (see DTYPE); tensors keep their device
-        value = th.as_tensor(value, dtype=DTYPE)
+        # parameters are float32 (DTYPE) unless the model asks for float64; tensors keep their device
+        value = th.as_tensor(value, dtype=dtype)
 
         if value.ndim == 0:
             if isinstance(constraint, PositiveDefinite):
@@ -65,12 +65,12 @@ class ExponentialFamilyDistribution:
         return value
 
     @classmethod
-    def validate_common_params(cls, K: int, D: int, theta: list[th.Tensor]) -> list[th.Tensor]:
+    def validate_common_params(cls, K: int, D: int, theta: list[th.Tensor], dtype: th.dtype = DTYPE) -> list[th.Tensor]:
         out = []
         for i in range(len(theta)):
             out.append(cls.__validate_params(cls._theta_names[i], theta[i],
                                              cls._theta_shape_list[i](K, D), cls._theta_constraints_list[i](K, D),
-                                             cls.__name__))
+                                             cls.__name__, dtype))
         return out
 
 

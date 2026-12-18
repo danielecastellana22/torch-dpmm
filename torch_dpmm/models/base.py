@@ -8,7 +8,7 @@ from torch_dpmm.bayesian_distributions import BayesianDistribution, CategoricalS
 from torch.autograd.function import once_differentiable
 from torch.autograd import Function
 from torch.optim.optimizer import register_optimizer_step_pre_hook
-from torch_dpmm.utils.constants import DTYPE
+from torch_dpmm.utils.constants import DTYPE, SUPPORTED_DTYPES
 import torch_dpmm
 
 
@@ -110,8 +110,9 @@ class DPMMFunction(Function):
             K, D = r.shape[-1], data.shape[-1]
             sbp_updates = var_eta_updates[:2]
             emiss_updates = var_eta_updates[2:]
-            CategoricalSBP.validate_common_params(K, D, CategoricalSBP.natural_to_common(sbp_updates))
-            emission_distr_class.validate_common_params(K, D, emission_distr_class.natural_to_common(emiss_updates))
+            CategoricalSBP.validate_common_params(K, D, CategoricalSBP.natural_to_common(sbp_updates), data.dtype)
+            emission_distr_class.validate_common_params(K, D, emission_distr_class.natural_to_common(emiss_updates),
+                                                        data.dtype)
 
         # The natural gradient is the difference between the current value and the new one
         # We also consider elbo_grad to mimic the backpropagation. It should be always 1.
@@ -138,7 +139,8 @@ class DPMM(nn.Module):
         emission_var_eta (list[nn.Parameter]): Variational parameters for emission distribution.
     """
     def __init__(self, K, D, alphaDP,
-                 emission_distr_class: Type[BayesianDistribution], emission_prior_theta: list[th.Tensor]):
+                 emission_distr_class: Type[BayesianDistribution], emission_prior_theta: list[th.Tensor],
+                 dtype: th.dtype = DTYPE):
         """
         Initializes an instance of the class with specified parameters for a Bayesian mixture model.
 
@@ -169,6 +171,8 @@ class DPMM(nn.Module):
             for parameter validation and transformation.
         emission_prior_theta: list[th.Tensor]
             List of tensors representing the prior common parameters for the emission distributions.
+        dtype: th.dtype
+            float32 (default) or float64: dtype of the parameters, of the buffers and of the computations.
 
         Raises:
         TypeError: If emission_distr_class is not a subclass of BayesianDistribution.
@@ -176,13 +180,15 @@ class DPMM(nn.Module):
             or validation methods.
         """
         super().__init__()
+        if dtype not in SUPPORTED_DTYPES:
+            raise TypeError(f'dtype must be th.float32 or th.float64, got {dtype}.')
 
         self.K = K  # number of mixture components
         self.D = D  # size of output vector
         self.emission_distr_class = emission_distr_class
 
         # store the prior nat params of the mixture weights and create the variational parameters
-        mix_weights_prior_theta = CategoricalSBP.validate_common_params(K, D, [1, alphaDP])
+        mix_weights_prior_theta = CategoricalSBP.validate_common_params(K, D, [1, alphaDP], dtype)
         self.mix_weights_var_eta = []
         for i, p in enumerate(CategoricalSBP.common_to_natural(mix_weights_prior_theta)):
             b_name = f'mix_prior_eta_{i}'
@@ -191,7 +197,7 @@ class DPMM(nn.Module):
             self.register_parameter(p_name, self._new_var_eta(p))
             self.mix_weights_var_eta.append(self.get_parameter(p_name))
 
-        emission_prior_theta = emission_distr_class.validate_common_params(K, D, emission_prior_theta)
+        emission_prior_theta = emission_distr_class.validate_common_params(K, D, emission_prior_theta, dtype)
         self.emission_var_eta = []
         for i, p in enumerate(emission_distr_class.common_to_natural(emission_prior_theta)):
             b_name = f'emission_prior_eta_{i}'
@@ -200,13 +206,19 @@ class DPMM(nn.Module):
             self.register_parameter(p_name, self._new_var_eta(p))
             self.emission_var_eta.append(self.get_parameter(p_name))
             
+    @property
+    def dtype(self) -> th.dtype:
+        """The dtype the model works in (th.float32 or th.float64): of its parameters, buffers and computations."""
+        return self.mix_weights_var_eta[0].dtype
+
     def _check_dtype(self):
-        # the model always works in float32: model.double(), model.half() or model.to(dtype) are not supported
-        wrong = {t.dtype for t in list(self.parameters()) + list(self.buffers())} - {DTYPE}
-        if wrong:
-            raise TypeError(f'{type(self).__name__} always works in {DTYPE}, but some of its parameters are '
-                            f'{", ".join(str(d) for d in sorted(wrong, key=str))} (e.g. after model.double()). '
-                            f'Convert it back with model.to({DTYPE}); the input data can have any dtype.')
+        # the model works in float32 or float64: model.double() and model.float() switch between them, other dtypes
+        # (model.half(), model.to(th.bfloat16), ...) are not supported
+        dtypes = {t.dtype for t in list(self.parameters()) + list(self.buffers())}
+        if len(dtypes) != 1 or not dtypes <= set(SUPPORTED_DTYPES):
+            raise TypeError(f'{type(self).__name__} works in th.float32 or th.float64, but its parameters are '
+                            f'{", ".join(str(d) for d in sorted(dtypes, key=str))} (e.g. after model.half()). '
+                            f'Convert it with model.float() or model.double(); the input data can have any dtype.')
 
     @staticmethod
     def _new_var_eta(prior_eta_i):
@@ -245,7 +257,7 @@ class DPMM(nn.Module):
         a plain SGD step (no momentum, no weight decay) then performs the variational update. Any other optimiser
         raises a warning at its first step.
 
-        x is converted to float32: the model always works in float32.
+        x is converted to the dtype of the model (float32 unless it was built with dtype=th.float64).
 
         Parameters:
         x: tensor of shape N x D, the data (or a minibatch of it).
@@ -258,7 +270,7 @@ class DPMM(nn.Module):
         elements of the whole dataset (dataset_size x D), and the log normaliser of the assignments (N).
         """
         self._check_dtype()
-        x = x.to(DTYPE)  # the model always works in float32
+        x = x.to(self.dtype)
         scale = 1.0 if dataset_size is None else dataset_size / x.shape[0]
         return DPMMFunction.apply(x, self.emission_distr_class,
                                   self.mix_weights_prior_eta + self.emission_prior_eta,  # concatenate the eta lists
@@ -295,14 +307,14 @@ class DPMM(nn.Module):
         """
         self._check_dtype()
         if x is not None:
-            x = x.to(DTYPE)  # the model always works in float32
+            x = x.to(self.dtype)
         if mask is None:
             mask = th.ones(self.K, dtype=th.bool, device=self.mix_weights_var_eta[0].device)
 
         K = th.sum(mask)
         mix_init_eta = None
         if mix_init_theta is not None:
-            mix_init_theta = CategoricalSBP.validate_common_params(K, self.D, mix_init_theta)
+            mix_init_theta = CategoricalSBP.validate_common_params(K, self.D, mix_init_theta, self.dtype)
             mix_init_eta = CategoricalSBP.common_to_natural(mix_init_theta)
 
         for i, p in enumerate(self.mix_weights_var_eta):
@@ -312,7 +324,8 @@ class DPMM(nn.Module):
                 p.data[mask] = 1
 
         if emission_init_theta is not None:
-            emission_init_theta = self.emission_distr_class.validate_common_params(K, self.D, emission_init_theta)
+            emission_init_theta = self.emission_distr_class.validate_common_params(K, self.D, emission_init_theta,
+                                                                                    self.dtype)
             emission_init_eta = self.emission_distr_class.common_to_natural(emission_init_theta)
         else:
             emission_init_eta = self._get_init_vals_emission_var_eta(x, mask)

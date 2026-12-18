@@ -1,7 +1,7 @@
 [project]
 name = "torch-dpmm"
 license = "MIT AND (Apache-2.0 OR BSD-2-Clause)"
-version = "0.0.6"
+version = "0.0.7"
 authors = [
   { name="Daniele Castellana", email="danielecastellana22@gmail.com" },
 ]

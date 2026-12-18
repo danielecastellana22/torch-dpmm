@@ -1,5 +1,6 @@
 import torch as th
 from torch_dpmm.exp_family import ExponentialFamilyDistribution
+from torch_dpmm.utils.constants import DTYPE
 
 __all__ = ['BayesianDistribution']
 
@@ -15,8 +16,8 @@ class BayesianDistribution:
     _exp_distr_class: ExponentialFamilyDistribution = None
 
     @classmethod
-    def validate_common_params(cls, K: int, D: int, theta: list[th.Tensor]) -> list[th.Tensor]:
-        return cls._exp_distr_class.validate_common_params(K, D, theta)
+    def validate_common_params(cls, K: int, D: int, theta: list[th.Tensor], dtype: th.dtype = DTYPE) -> list[th.Tensor]:
+        return cls._exp_distr_class.validate_common_params(K, D, theta, dtype)
 
     @classmethod
     def expected_log_params(cls, eta: list[th.Tensor]) -> list[th.Tensor]:

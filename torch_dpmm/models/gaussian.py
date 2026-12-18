@@ -8,7 +8,7 @@ from torch_dpmm.utils.constants import DTYPE
 __all__ = ['FullGaussianDPMM', 'DiagonalGaussianDPMM', 'UnitGaussianDPMM', 'IsotropicGaussianDPMM']
 
 
-def _get_gaussian_init_vals(x, D, mask, v_c=None, v_n=None):
+def _get_gaussian_init_vals(x, D, mask, dtype, v_c=None, v_n=None):
     """
     Computes initial values for a Gaussian mixture model's parameters, such as
     tau (cluster means), c, B (cluster variances), and n, based on the given
@@ -23,6 +23,8 @@ def _get_gaussian_init_vals(x, D, mask, v_c=None, v_n=None):
     mask: torch.Tensor
         Binary mask tensor indicating which clusters to initialize. Its sum
         represents the number of clusters to initialize.
+    dtype: torch.dtype
+        The dtype of the model (float32 or float64).
     v_c: Optional[int]
         Value used for initializing c. Defaults to 1.
     v_n: Optional[int]
@@ -52,7 +54,7 @@ def _get_gaussian_init_vals(x, D, mask, v_c=None, v_n=None):
 
     # compute initialisation for tau
     if x is None:
-        tau = th.zeros([K_to_init, D], dtype=DTYPE, device=mask.device)
+        tau = th.zeros([K_to_init, D], dtype=dtype, device=mask.device)
     else:
         x_np = x.detach().cpu().numpy()
         # k-means++ draws its seed from torch's RNG, so th.manual_seed makes the initialisation reproducible
@@ -61,28 +63,28 @@ def _get_gaussian_init_vals(x, D, mask, v_c=None, v_n=None):
         if x_np.shape[0] >= K_to_init:
             # there are enough sample to init all K_to_init clusters
             mean_np, _ = kmeans_plusplus(x_np, K_to_init, random_state=seed)
-            tau = th.tensor(mean_np, dtype=DTYPE, device=mask.device)
+            tau = th.tensor(mean_np, dtype=dtype, device=mask.device)
         else:
             # there are few samples
             to_init = x_np.shape[0]
             mean_np, _ = kmeans_plusplus(x_np, to_init, random_state=seed)
-            tau = th.zeros([K_to_init, D], dtype=DTYPE, device=mask.device)
-            tau[:to_init] = th.tensor(mean_np, dtype=DTYPE, device=mask.device)
+            tau = th.zeros([K_to_init, D], dtype=dtype, device=mask.device)
+            tau[:to_init] = th.tensor(mean_np, dtype=dtype, device=mask.device)
 
     # compute initialisation for B: the variance of x pooled over all its entries. Together with n = D + 2 it gives
     # the expected precision (D + 2) / var(x): a wide start, so that the components compete and the extra ones are
     # pruned (narrower, data-driven starts split the true clusters; see todo.md)
-    B = th.tensor(1.0, dtype=DTYPE, device=mask.device)
+    B = th.tensor(1.0, dtype=dtype, device=mask.device)
     if x is not None and x.numel() > 1:
-        var_x = th.var(x.to(DTYPE))
+        var_x = th.var(x.to(dtype))
         if var_x > 0:  # constant data: keep 1
             B = var_x.to(mask.device) * B
 
     # compute initialisation for c
-    c = v_c * th.ones([K_to_init], dtype=DTYPE, device=mask.device)
+    c = v_c * th.ones([K_to_init], dtype=dtype, device=mask.device)
 
     # compute initialisation for n
-    n = v_n * th.ones([K_to_init], dtype=DTYPE, device=mask.device)
+    n = v_n * th.ones([K_to_init], dtype=dtype, device=mask.device)
 
     return tau, c, B, n
 
@@ -93,8 +95,9 @@ def _check_strength(var_prior_strength):
 
 
 def _as_tensor(var_prior):
-    # lists and arrays become tensors (a list times a number would repeat the list instead of scaling it)
-    return var_prior if isinstance(var_prior, th.Tensor) else th.as_tensor(var_prior, dtype=DTYPE)
+    # lists and arrays become tensors (a list times a number would repeat the list instead of scaling it); float64, so
+    # that a float64 model gets the prior at full precision (the validation converts it to the dtype of the model)
+    return var_prior if isinstance(var_prior, th.Tensor) else th.as_tensor(var_prior, dtype=th.float64)
 
 
 # From the interpretable prior to the common params of the NIW priors. For every model:
@@ -150,7 +153,8 @@ class FullGaussianDPMM(DPMM):
         alphaDP (float): The concentration parameter of the Dirichlet Process.
     """
 
-    def __init__(self, K, D, alphaDP, mu_prior, mu_prior_strength, var_prior, var_prior_strength):
+    def __init__(self, K, D, alphaDP, mu_prior, mu_prior_strength, var_prior, var_prior_strength,
+                 dtype=DTYPE):
         """
         Initializes an instance of the FullGaussianDPMM class.
 
@@ -168,13 +172,15 @@ class FullGaussianDPMM(DPMM):
             var_prior (Union[float, array-like]): Expected covariance matrix E[Sigma] (a scalar is var_prior * I).
             var_prior_strength (float): Relative precision of Sigma around its mean, > 0:
                 E[Sigma_dd]^2 / Var(Sigma_dd). Its standard deviation is var_prior / sqrt(var_prior_strength).
+            dtype (th.dtype): float32 (default) or float64. float64 is slower, but needed for large datasets: the
+                natural parameters accumulate the statistics of all the samples and lose precision in float32.
         """
         mu0, lam, Phi, nu = _to_full_common_params(D, mu_prior, mu_prior_strength, var_prior, var_prior_strength)
-        super(FullGaussianDPMM, self).__init__(K, D, alphaDP, FullNormalINIW, [mu0, lam, Phi, nu])
+        super(FullGaussianDPMM, self).__init__(K, D, alphaDP, FullNormalINIW, [mu0, lam, Phi, nu], dtype)
         self.init_var_params()
 
     def _get_init_vals_emission_var_eta(self, x: th.Tensor | None, mask):
-        tau, c, B, n = _get_gaussian_init_vals(x, self.D, mask)
+        tau, c, B, n = _get_gaussian_init_vals(x, self.D, mask, self.dtype)
         B = th.diag_embed(B*th.ones_like(tau))
         return self.emission_distr_class.common_to_natural([tau, c, B, n])
 
@@ -194,7 +200,8 @@ class DiagonalGaussianDPMM(DPMM):
         D (int): Dimensionality of the data.
         alphaDP (float): Concentration parameter for the Dirichlet Process.
     """
-    def __init__(self, K, D, alphaDP,  mu_prior, mu_prior_strength, var_prior, var_prior_strength):
+    def __init__(self, K, D, alphaDP, mu_prior, mu_prior_strength, var_prior, var_prior_strength,
+                 dtype=DTYPE):
         """
         Initializes a DiagonalGaussianDPMM class instance.
 
@@ -212,14 +219,16 @@ class DiagonalGaussianDPMM(DPMM):
             var_prior (float or array): Expected variance of each dimension E[s_d] (a scalar or D values).
             var_prior_strength (float): Relative precision of each s_d around its mean, > 0: E[s_d]^2 / Var(s_d).
                 Its standard deviation is var_prior / sqrt(var_prior_strength).
+            dtype (th.dtype): float32 (default) or float64. float64 is slower, but needed for large datasets: the
+                natural parameters accumulate the statistics of all the samples and lose precision in float32.
         """
         mu0, lam, Phi, nu = _to_diagonal_common_params(D, mu_prior, mu_prior_strength, var_prior,
                                                        var_prior_strength)
-        super(DiagonalGaussianDPMM, self).__init__(K, D, alphaDP, DiagonalNormalNIW, [mu0, lam, Phi, nu])
+        super(DiagonalGaussianDPMM, self).__init__(K, D, alphaDP, DiagonalNormalNIW, [mu0, lam, Phi, nu], dtype)
         self.init_var_params()
 
     def _get_init_vals_emission_var_eta(self, x: th.Tensor = None, mask=None):
-        tau, c, B, n = _get_gaussian_init_vals(x, self.D, mask)
+        tau, c, B, n = _get_gaussian_init_vals(x, self.D, mask, self.dtype)
         B = B*th.ones_like(tau)
         return self.emission_distr_class.common_to_natural([tau, c, B, n])
 
@@ -239,7 +248,8 @@ class IsotropicGaussianDPMM(DPMM):
         alphaDP (float): Concentration parameter for the Dirichlet Process.
         emission_distr_class (type): The type class describing the emission model distribution.
     """
-    def __init__(self, K, D, alphaDP, mu_prior, mu_prior_strength, var_prior, var_prior_strength):
+    def __init__(self, K, D, alphaDP, mu_prior, mu_prior_strength, var_prior, var_prior_strength,
+                 dtype=DTYPE):
         """
         Initializes a Single-Gaussian Dirichlet Process Mixture Model (DPMM) with specified parameters.
 
@@ -260,6 +270,9 @@ class IsotropicGaussianDPMM(DPMM):
         var_prior_strength : float
             Relative precision of s around its mean, > 0: E[s]^2 / Var(s). Its standard deviation is
             var_prior / sqrt(var_prior_strength).
+        dtype : th.dtype
+            float32 (default) or float64. float64 is slower, but needed for large datasets: the natural parameters
+            accumulate the statistics of all the samples and lose precision in float32.
 
         Raises:
         TypeError
@@ -270,11 +283,11 @@ class IsotropicGaussianDPMM(DPMM):
 
         """
         mu0, lam, p, nu = _to_isotropic_common_params(D, mu_prior, mu_prior_strength, var_prior, var_prior_strength)
-        super(IsotropicGaussianDPMM, self).__init__(K, D, alphaDP, SingleNormalNIW, [mu0, lam, p, nu])
+        super(IsotropicGaussianDPMM, self).__init__(K, D, alphaDP, SingleNormalNIW, [mu0, lam, p, nu], dtype)
         self.init_var_params()
 
     def _get_init_vals_emission_var_eta(self, x: th.Tensor | None, mask):
-        tau, c, B, n = _get_gaussian_init_vals(x, self.D, mask)
+        tau, c, B, n = _get_gaussian_init_vals(x, self.D, mask, self.dtype)
         B = B * th.ones_like(c)
         return self.emission_distr_class.common_to_natural([tau, c, B, n])
 
@@ -295,7 +308,7 @@ class UnitGaussianDPMM(DPMM):
     Attributes:
         None
     """
-    def __init__(self, K, D, alphaDP,  mu_prior, mu_prior_strength):
+    def __init__(self, K, D, alphaDP, mu_prior, mu_prior_strength, dtype=DTYPE):
         """
         Initialize a UnitGaussianDPMM instance.
 
@@ -315,14 +328,16 @@ class UnitGaussianDPMM(DPMM):
             Mean of the Gaussian prior distribution.
         mu_prior_strength : float
             Strength (precision) of the Gaussian prior.
+        dtype : th.dtype
+            float32 (default) or float64.
 
         Raises:
             No explicit errors are raised by this method directly.
         """
         mu0, lam = mu_prior, mu_prior_strength
-        super(UnitGaussianDPMM, self).__init__(K, D, alphaDP, UnitNormalSpherical, [mu0, lam])
+        super(UnitGaussianDPMM, self).__init__(K, D, alphaDP, UnitNormalSpherical, [mu0, lam], dtype)
         self.init_var_params()
 
     def _get_init_vals_emission_var_eta(self, x: th.Tensor | None, mask):
-        tau, c, _, _ = _get_gaussian_init_vals(x, self.D, mask)
+        tau, c, _, _ = _get_gaussian_init_vals(x, self.D, mask, self.dtype)
         return self.emission_distr_class.common_to_natural([tau, c])
