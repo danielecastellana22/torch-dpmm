@@ -63,15 +63,19 @@ class DPMMFunction(Function):
     The gradient returned by backward is a natural gradient: an SGD step with learning rate lr performs the SVI
     update eta <- (1 - lr) * eta + lr * eta_hat. Only plain SGD (no momentum, no weight decay) preserves this.
 
+    `ref` is the reference frame of the emission parameters (K x D, see BayesianDistribution._has_location), or None
+    for the origin: the emission eta (variational and prior) are the natural parameters of the distribution of
+    (mu - ref), and the sufficient statistics are computed on x - ref. The update is linear in eta within the frame.
+
     Attributes:
         None
     """
     @staticmethod
-    def forward(ctx, data, emission_distr_class, prior_eta, scale, *var_eta):
+    def forward(ctx, data, emission_distr_class, prior_eta, scale, ref, *var_eta):
         mix_weights_prior_eta, emission_prior_eta = prior_eta[:2], prior_eta[2:]
         mix_weights_var_eta, emission_var_eta = var_eta[:2], var_eta[2:]
         pi_contribution = CategoricalSBP.expected_log_params(mix_weights_var_eta)[0]
-        data_contribution = emission_distr_class.expected_data_loglikelihood(data, emission_var_eta)
+        data_contribution = emission_distr_class.expected_data_loglikelihood(data, emission_var_eta, ref)
 
         log_unnorm_r = pi_contribution.unsqueeze(0) + data_contribution
         log_r, log_Z = log_normalise(log_unnorm_r)
@@ -89,6 +93,7 @@ class DPMMFunction(Function):
         ctx.emission_distr_class = emission_distr_class
         ctx.prior_eta = prior_eta
         ctx.scale = scale
+        ctx.ref = None if ref is None else ref.clone()
 
         # normalise by the number of elements of the whole dataset
         return r, -elbo / (scale * th.numel(data)), log_Z
@@ -101,7 +106,7 @@ class DPMMFunction(Function):
         r, data, *var_eta = ctx.saved_tensors
 
         var_eta_suff_stasts = CategoricalSBP.compute_posterior_suff_stats(r) + \
-                              emission_distr_class.compute_posterior_suff_stats(r, data)
+                              emission_distr_class.compute_posterior_suff_stats(r, data, ctx.ref)
 
         var_eta_updates = [prior_eta[i] + ctx.scale * var_eta_suff_stasts[i] for i in range(len(prior_eta))]
 
@@ -118,8 +123,8 @@ class DPMMFunction(Function):
         # We also consider elbo_grad to mimic the backpropagation. It should be always 1.
         var_eta_grads = [(var_eta[i] - var_eta_updates[i]) * elbo_grad for i in range(len(var_eta))]
 
-        # there is no gradient for the data x, the emission class, the prior and the scale
-        return (None, None, None, None) + tuple(var_eta_grads)
+        # there is no gradient for the data x, the emission class, the prior, the scale and the reference frame
+        return (None, None, None, None, None) + tuple(var_eta_grads)
 
 
 class DPMM(nn.Module):
@@ -205,6 +210,12 @@ class DPMM(nn.Module):
             self.register_buffer(b_name, p.contiguous())
             self.register_parameter(p_name, self._new_var_eta(p))
             self.emission_var_eta.append(self.get_parameter(p_name))
+
+        # reference frame of the emission parameters (see BayesianDistribution._has_location): the variational eta
+        # are measured from emission_ref, moved to the mean of each component at every forward. The prior buffers
+        # stay in the origin frame and are moved to emission_ref when needed.
+        has_location = emission_distr_class._has_location
+        self.register_buffer('emission_ref', th.zeros(K, D, dtype=dtype) if has_location else None)
             
     @property
     def dtype(self) -> th.dtype:
@@ -247,7 +258,43 @@ class DPMM(nn.Module):
 
     @property
     def emission_prior_eta(self):
+        """The natural parameters of the emission prior, in the origin frame."""
         return [self.get_buffer(f'emission_prior_eta_{i}') for i in range(len(self.emission_var_eta))]
+
+    def _emission_prior_eta_in_frame(self):
+        # the prior in the frame of the variational parameters
+        if self.emission_ref is None:
+            return self.emission_prior_eta
+        return self.emission_distr_class.change_frame(self.emission_prior_eta, self.emission_ref)
+
+    @th.no_grad()
+    def _recentre(self):
+        """
+        Moves the reference frame of each component to its current mean, so that the natural parameters stay small
+        (eta_1 = 0 and eta_3 = B for a NIW). q does not change, only its coordinates. Done at every forward: the
+        update of the following optimiser step is then computed and applied in the same frame.
+        """
+        if self.emission_ref is None:
+            return
+        cls = self.emission_distr_class
+        theta = cls._exp_distr_class.natural_to_common(list(self.emission_var_eta))
+        delta = theta[0]
+        if not th.any(delta != 0):
+            # already centred (no update since the last forward): leave the parameters untouched, so that the
+            # tensors saved by a previous forward stay valid for its backward
+            return
+        self.emission_ref += delta
+        theta[0] = th.zeros_like(delta)
+        for p, v in zip(self.emission_var_eta, cls._exp_distr_class.common_to_natural(theta)):
+            p.copy_(v)
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        # checkpoints from before the reference frame (v0.0.7 and older) have no emission_ref: their parameters are
+        # in the origin frame
+        key = prefix + 'emission_ref'
+        if self.emission_ref is not None and key not in state_dict:
+            state_dict[key] = th.zeros_like(self.emission_ref)
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def forward(self, x, dataset_size=None):
         """
@@ -271,10 +318,11 @@ class DPMM(nn.Module):
         """
         self._check_dtype()
         x = x.to(self.dtype)
+        self._recentre()
         scale = 1.0 if dataset_size is None else dataset_size / x.shape[0]
         return DPMMFunction.apply(x, self.emission_distr_class,
-                                  self.mix_weights_prior_eta + self.emission_prior_eta,  # concatenate the eta lists
-                                  scale,
+                                  self.mix_weights_prior_eta + self._emission_prior_eta_in_frame(),  # concatenate
+                                  scale, self.emission_ref,
                                   *(self.mix_weights_var_eta + self.emission_var_eta))  # concatenate the eta lists
 
     def init_var_params(self, x=None, mask=None, mix_init_theta=None, emission_init_theta=None):
@@ -326,19 +374,25 @@ class DPMM(nn.Module):
         if emission_init_theta is not None:
             emission_init_theta = self.emission_distr_class.validate_common_params(K, self.D, emission_init_theta,
                                                                                     self.dtype)
-            emission_init_eta = self.emission_distr_class.common_to_natural(emission_init_theta)
         else:
-            emission_init_eta = self._get_init_vals_emission_var_eta(x, mask)
+            emission_init_theta = self._get_init_vals_emission_var_theta(x, mask)
+        emission_init_theta = list(emission_init_theta)
+
+        if self.emission_ref is not None:
+            # each initialised component starts in its own frame, centred on its initial mean
+            self.emission_ref[mask] = emission_init_theta[0].to(self.emission_ref)
+            emission_init_theta[0] = th.zeros_like(emission_init_theta[0])
+        emission_init_eta = self.emission_distr_class.common_to_natural(emission_init_theta)
 
         for i, p in enumerate(self.emission_var_eta):
             p.data[mask] = emission_init_eta[i]
 
-    def _get_init_vals_emission_var_eta(self, x, mask):
+    def _get_init_vals_emission_var_theta(self, x, mask):
         """
-        Initializes emission variable eta for emission distributions.
+        Initial values of the emission variational parameters, in their common parametrisation (the location, if
+        any, in the origin frame), for the components in mask.
 
-        This method calculates initialization values for the emission variable eta
-        using provided data and mask inputs.
+        This method calculates initialization values using provided data and mask inputs.
 
         Raises
         ------
@@ -358,8 +412,10 @@ class DPMM(nn.Module):
             Generator: A generator that yields the detached variational parameters in their common
             parameterization.
         """
-        params = CategoricalSBP.natural_to_common(self.mix_weights_var_eta) + \
-                 self.emission_distr_class.natural_to_common(self.emission_var_eta)
+        emission_params = self.emission_distr_class.natural_to_common(self.emission_var_eta)
+        if self.emission_ref is not None:
+            emission_params[0] = self.emission_ref + emission_params[0]
+        params = CategoricalSBP.natural_to_common(self.mix_weights_var_eta) + emission_params
 
         return (p.detach() for p in params)
 
@@ -404,6 +460,9 @@ class DPMM(nn.Module):
         """
         r = CategoricalSBP.expected_params(self.mix_weights_var_eta)[0].detach()
         expected_emission_params = [v.detach() for v in self.emission_distr_class.expected_params(self.emission_var_eta)]
+        if self.emission_ref is not None:
+            # the expected location is measured from the reference frame
+            expected_emission_params[0] = self.emission_ref + expected_emission_params[0]
 
         return r, expected_emission_params
 

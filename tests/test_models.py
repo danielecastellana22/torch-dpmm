@@ -328,37 +328,137 @@ def test_float64_model(model_class, kwargs):
         assert th.allclose(p32.double(), p64, rtol=1e-4, atol=1e-4)
 
 
-def test_float64_large_dataset():
-    # The natural parameters accumulate sum_i x_i x_i^T, and B = eta_3 - lam tau tau^T cancels: in float32 the error
-    # grows with N |mean|^2 and B is no longer positive definite (Cholesky error). float64 gives the exact posterior.
-    from torch_dpmm.bayesian_distributions import FullNormalINIW
+def _large_cluster_data(N, Dx=2, value=300.):
     th.manual_seed(0)
-    N, Dx = 100000, 2
     x = th.randn(N, Dx, dtype=th.float64)
-    x[:, 0] = 300.  # a channel constant inside the cluster, away from 0
-    kw = dict(K=1, D=Dx, alphaDP=1, mu_prior=0, mu_prior_strength=0.01, var_prior=1, var_prior_strength=1)
-    # exact NIW posterior: B = Phi0 + S + lam0 N / (lam0 + N) (xbar - mu0)(xbar - mu0)^T, with Phi0 = 4 I
-    lam0, Phi0 = 0.01, 4 * th.eye(Dx, dtype=th.float64)
+    x[:, 0] = value  # a channel constant inside the cluster, away from 0
+    return x
+
+
+def _exact_niw_B(x, lam0=0.01, Phi0=4.):
+    # exact NIW posterior of one cluster: B = Phi0 + S + lam0 N / (lam0 + N) (xbar - mu0)(xbar - mu0)^T, mu0 = 0
+    N, Dx = x.shape
     xbar = x.mean(0)
-    B = Phi0 + (x - xbar).T @ (x - xbar) + lam0 * N / (lam0 + N) * th.outer(xbar, xbar)
+    return Phi0 * th.eye(Dx, dtype=th.float64) + (x - xbar).T @ (x - xbar) + lam0 * N / (lam0 + N) * th.outer(xbar, xbar)
 
-    B_learnt = {}
+
+@pytest.mark.parametrize('dtype', [th.float32, th.float64], ids=['float32', 'float64'])
+def test_large_dataset(dtype):
+    # Measured from the origin, eta_3 accumulates sum_i x_i x_i^T and B = eta_3 - lam tau tau^T cancels: in float32
+    # the error grows with N |mean|^2 and B is no longer positive definite. In the per-component frame it is exact.
+    from torch_dpmm.bayesian_distributions import FullNormalINIW
+    x = _large_cluster_data(100000)
+    m = FullGaussianDPMM(K=1, D=2, alphaDP=1, mu_prior=0, mu_prior_strength=0.01, var_prior=1, var_prior_strength=1,
+                         dtype=dtype)
+    m.init_var_params(x)
+    _one_step(m, x)  # K = 1: one step with lr = 1 gives the exact posterior
+    B = FullNormalINIW.natural_to_common(m.emission_var_eta)[2][0].double()
+    assert th.allclose(B, _exact_niw_B(x), rtol=1e-6 if dtype == th.float64 else 1e-4, atol=1e-3)
+    _, loss, _ = m(x)
+    assert th.isfinite(loss)
+    # the old computation, in the origin frame, loses B in float32
+    if dtype == th.float32:
+        r = th.ones(x.shape[0], 1)
+        eta_hat = [p + s for p, s in zip(m.emission_prior_eta,
+                                         FullNormalINIW.compute_posterior_suff_stats(r, x.float()))]
+        assert th.linalg.eigvalsh(FullNormalINIW.natural_to_common(eta_hat)[2][0].double()).min() < 0
+
+
+@pytest.mark.parametrize('model_class', [FullGaussianDPMM, DiagonalGaussianDPMM, IsotropicGaussianDPMM])
+def test_large_dataset_training_float32(model_class):
+    # a large cluster with a constant channel far from 0, and a second cluster: float32 training gives the same
+    # result as float64 (before the reference frame: Cholesky error for the full model, NaN or wrong results for the
+    # other two)
+    x = th.cat([_large_cluster_data(20000), th.randn(5000, 2, dtype=th.float64) - 5])
+    out = {}
     for dtype in [th.float32, th.float64]:
-        m = FullGaussianDPMM(**kw, dtype=dtype)
+        th.manual_seed(0)
+        m = model_class(K=3, D=2, alphaDP=1, mu_prior=0, mu_prior_strength=0.01, var_prior=1, var_prior_strength=1,
+                        dtype=dtype)
         m.init_var_params(x)
-        _one_step(m, x)  # K = 1: one step with lr = 1 gives the exact posterior
-        B_learnt[dtype] = FullNormalINIW.natural_to_common(m.emission_var_eta)[2][0].double()
+        for _ in range(10):
+            _one_step(m, x)
+        out[dtype] = [m(x)[1].double()] + [v.double() for v in m.get_expected_params()[1]]
+    for v32, v64 in zip(out[th.float32], out[th.float64]):
+        assert th.allclose(v32, v64, rtol=1e-4, atol=1e-4)
 
-    # float32: B[0, 0] (about 900) is lost to rounding, B is not positive definite and the next forward fails
-    assert th.linalg.eigvalsh(B_learnt[th.float32]).min() < 0
-    with pytest.raises(th.linalg.LinAlgError):
-        m32 = FullGaussianDPMM(**kw)
-        m32.init_var_params(x)
-        _one_step(m32, x)
-        m32(x)
-    # float64: the exact posterior
-    assert th.allclose(B_learnt[th.float64], B, rtol=1e-6)
 
+def _origin_frame(m):
+    # the same model without the reference frame: its parameters are measured from the origin (as before v0.0.8)
+    m.emission_ref = None
+    return m
+
+
+@pytest.mark.parametrize('model_class, kwargs', MODELS, ids=MODEL_IDS)
+def test_reference_frame_gives_the_same_training(model_class, kwargs):
+    # in float64 the frame changes nothing but the rounding: full batch and minibatches, lr < 1
+    th.manual_seed(0)
+    x = th.cat([th.randn(40, D) + 4 * th.randn(1, D) for _ in range(3)]).double()
+    out = []
+    for use_frame in [True, False]:
+        th.manual_seed(1)
+        m = model_class(K=K, D=D, alphaDP=1, mu_prior=0.5, mu_prior_strength=0.1, dtype=th.float64, **kwargs)
+        if not use_frame:
+            _origin_frame(m)
+        m.init_var_params(x)
+        losses = [_one_step(m, x, lr=0.7) for _ in range(4)]
+        losses += [_one_step(m, x[i::2], lr=0.5, dataset_size=x.shape[0]) for i in [0, 1, 0]]
+        out.append([th.stack(losses), m(x)[0]] + m.get_expected_params()[1] + list(m.get_var_params()))
+    for a, b in zip(*out):
+        assert th.allclose(a, b, rtol=1e-9, atol=1e-9)
+
+
+@pytest.mark.parametrize('model_class, kwargs', MODELS, ids=MODEL_IDS)
+def test_recentring_does_not_change_q(model_class, kwargs):
+    th.manual_seed(0)
+    x = th.randn(60, D).double() + 3
+    m = model_class(K=K, D=D, alphaDP=1, mu_prior=0, mu_prior_strength=0.1, dtype=th.float64, **kwargs)
+    m.init_var_params(x)
+    _one_step(m, x, lr=0.6)  # after a step the components are no longer centred on their frame
+    cls = m.emission_distr_class
+
+    def state():
+        kl = cls.kl_div(list(m.emission_var_eta), m._emission_prior_eta_in_frame())
+        return list(m.get_var_params()) + m.get_expected_params()[1] + [kl]
+
+    before = state()
+    assert th.any(m.emission_var_eta[0] != 0)
+    m._recentre()
+    assert th.all(m.emission_var_eta[0] == 0)  # eta_1 = lam (tau - ref) = 0
+    for a, b in zip(before, state()):
+        assert th.allclose(a, b, rtol=1e-10, atol=1e-10)
+
+
+def test_load_state_dict_without_reference_frame():
+    # checkpoints from before the frame have no emission_ref: their parameters are in the origin frame
+    th.manual_seed(0)
+    x = th.randn(60, D) + 3
+    old = _origin_frame(_make_model(FullGaussianDPMM, NIW_PRIOR, x))
+    _one_step(old, x)
+    sd = old.state_dict()
+    assert 'emission_ref' not in sd
+    new = FullGaussianDPMM(K=K, D=D, alphaDP=1, mu_prior=0, mu_prior_strength=0.1, **NIW_PRIOR)
+    new.load_state_dict(sd)
+    for a, b in zip(old.get_expected_params()[1], new.get_expected_params()[1]):
+        assert th.allclose(a, b)
+    assert th.allclose(old(x)[1], new(x)[1])
+
+
+@pytest.mark.parametrize('emission_class_name', ['FullNormalINIW', 'DiagonalNormalNIW', 'SingleNormalNIW',
+                                                 'UnitNormalSpherical'])
+def test_shifted_statistics(emission_class_name, monkeypatch):
+    # the statistics in the frame are those of x - ref, and do not depend on the chunking
+    from torch_dpmm.bayesian_distributions import mv_normal
+    cls = getattr(mv_normal, emission_class_name)
+    th.manual_seed(0)
+    x, r, ref = th.randn(50, D).double(), th.rand(50, K).double(), th.randn(K, D).double()
+    stats = cls.compute_posterior_suff_stats(r, x, ref)
+    expected = [th.stack([cls.compute_posterior_suff_stats(r[:, k:k + 1], x - ref[k])[i][0] for k in range(K)])
+                for i in range(len(stats))]
+    monkeypatch.setattr(mv_normal._shifted_chunks, '__defaults__', (7,))  # chunks of one row
+    chunked = cls.compute_posterior_suff_stats(r, x, ref)
+    for a, b, c in zip(stats, expected, chunked):
+        assert th.allclose(a, b) and th.allclose(c, b)
 
 def test_constraint_errors_name_the_distribution():
     from torch_dpmm.exp_family import Beta

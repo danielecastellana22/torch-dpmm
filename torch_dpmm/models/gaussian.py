@@ -179,10 +179,10 @@ class FullGaussianDPMM(DPMM):
         super(FullGaussianDPMM, self).__init__(K, D, alphaDP, FullNormalINIW, [mu0, lam, Phi, nu], dtype)
         self.init_var_params()
 
-    def _get_init_vals_emission_var_eta(self, x: th.Tensor | None, mask):
+    def _get_init_vals_emission_var_theta(self, x: th.Tensor | None, mask):
         tau, c, B, n = _get_gaussian_init_vals(x, self.D, mask, self.dtype)
         B = th.diag_embed(B*th.ones_like(tau))
-        return self.emission_distr_class.common_to_natural([tau, c, B, n])
+        return [tau, c, B, n]
 
 
 class DiagonalGaussianDPMM(DPMM):
@@ -227,10 +227,10 @@ class DiagonalGaussianDPMM(DPMM):
         super(DiagonalGaussianDPMM, self).__init__(K, D, alphaDP, DiagonalNormalNIW, [mu0, lam, Phi, nu], dtype)
         self.init_var_params()
 
-    def _get_init_vals_emission_var_eta(self, x: th.Tensor = None, mask=None):
+    def _get_init_vals_emission_var_theta(self, x: th.Tensor = None, mask=None):
         tau, c, B, n = _get_gaussian_init_vals(x, self.D, mask, self.dtype)
         B = B*th.ones_like(tau)
-        return self.emission_distr_class.common_to_natural([tau, c, B, n])
+        return [tau, c, B, n]
 
 
 class IsotropicGaussianDPMM(DPMM):
@@ -286,10 +286,10 @@ class IsotropicGaussianDPMM(DPMM):
         super(IsotropicGaussianDPMM, self).__init__(K, D, alphaDP, SingleNormalNIW, [mu0, lam, p, nu], dtype)
         self.init_var_params()
 
-    def _get_init_vals_emission_var_eta(self, x: th.Tensor | None, mask):
+    def _get_init_vals_emission_var_theta(self, x: th.Tensor | None, mask):
         tau, c, B, n = _get_gaussian_init_vals(x, self.D, mask, self.dtype)
         B = B * th.ones_like(c)
-        return self.emission_distr_class.common_to_natural([tau, c, B, n])
+        return [tau, c, B, n]
 
 
 class UnitGaussianDPMM(DPMM):
@@ -338,6 +338,6 @@ class UnitGaussianDPMM(DPMM):
         super(UnitGaussianDPMM, self).__init__(K, D, alphaDP, UnitNormalSpherical, [mu0, lam], dtype)
         self.init_var_params()
 
-    def _get_init_vals_emission_var_eta(self, x: th.Tensor | None, mask):
+    def _get_init_vals_emission_var_theta(self, x: th.Tensor | None, mask):
         tau, c, _, _ = _get_gaussian_init_vals(x, self.D, mask, self.dtype)
-        return self.emission_distr_class.common_to_natural([tau, c])
+        return [tau, c]

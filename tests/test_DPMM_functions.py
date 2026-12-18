@@ -34,7 +34,7 @@ def _do_test(is_diagonal):
     ctx = FakeCtx()
     my_pi, my_elbo_loss, _ = DPMMFunction.forward(ctx, x, emission_distr_class,
                                                   my_mix_prior_eta + my_emission_prior_eta,
-                                                  1.0,
+                                                  1.0, None,
                                                   *my_eta)
     # the diagonal model's responsibilities differ from bnpy's (see below): bnpy's update is computed from ours
     resp = my_pi.detach().double().numpy() if is_diagonal else None
@@ -50,7 +50,7 @@ def _do_test(is_diagonal):
     assert th.isclose(-my_elbo_loss, th.tensor(float(bnpy_elbo)), rtol=1e-4), f"{m_type}: elbo is not correct"
 
     # test the update
-    my_nat_grads = DPMMFunction.backward(ctx, None, th.tensor(1.0), None)[4:]
+    my_nat_grads = DPMMFunction.backward(ctx, None, th.tensor(1.0), None)[5:]
     my_new_nat_params = [my_eta[i] - lr * my_nat_grads[i] for i in range(len(my_eta))]
     my_nat_updates = [my_eta[i] - my_nat_grads[i] for i in range(len(my_nat_grads))]
     params_name = ['u', 'v', 'tau', 'c', 'B', 'n']
